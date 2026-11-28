@@ -1,0 +1,7 @@
+std = "roblox"
+
+exclude = ["Packages/**", "ServerPackages/**", "DevPackages/**", "tests/**"]
+
+[rules]
+shadowing = "allow"
+mixed_table = "allow"

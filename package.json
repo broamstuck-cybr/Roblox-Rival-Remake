@@ -1,0 +1,14 @@
+{
+  "name": "roblox-rival-remake",
+  "version": "1.0.0",
+  "private": true,
+  "description": "1:1 Competitive Arena Shooter Remake (Luau / Rojo / Lune)",
+  "scripts": {
+    "sourcemap": "rojo sourcemap --output sourcemap.json default.project.json",
+    "typecheck": "rojo sourcemap --output sourcemap.json default.project.json && luau-lsp analyze --sourcemap sourcemap.json --definitions \"$HOME/.rokit/cache/globalTypes.d.luau\" --base-luaurc .luaurc src/",
+    "lint": "selene src/",
+    "test": "lune run tests/run_tests.luau",
+    "build": "rojo build default.project.json --output build.rbxlx",
+    "check": "npm run typecheck && npm run lint && npm test && npm run build"
+  }
+}
