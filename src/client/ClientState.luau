@@ -35,6 +35,7 @@ export type MatchSnapshot = {
     isMatchPoint: boolean,
     isSuddenDeath: boolean,
     isBeginner2v2: boolean,
+    botName: string,
     shieldHp: number,
     maxShieldHp: number,
     swapsUsed: number,
@@ -231,6 +232,7 @@ ClientState.Match = {
     isMatchPoint = false,
     isSuddenDeath = false,
     isBeginner2v2 = false,
+    botName = "",
     shieldHp = 0,
     maxShieldHp = 0,
     swapsUsed = 0,
@@ -342,7 +344,10 @@ function ClientState.ApplyLoadoutState(raw: unknown): ()
     if typeof(raw) ~= "table" then
         return
     end
+    local now = os.clock()
     local data = raw :: { [string]: unknown }
+    local srvReloadSlot = if typeof(data.reloadingSlot) == "number" then data.reloadingSlot else -1
+    local srvReloadRem = if typeof(data.reloadRemainingSec) == "number" then data.reloadRemainingSec else 0
     if typeof(data.equippedLoadout) == "table" then
         local list = data.equippedLoadout :: { string }
         local ammoArr = if typeof(data.ammoInMag) == "table" then data.ammoInMag :: { number } else nil
@@ -351,17 +356,27 @@ function ClientState.ApplyLoadoutState(raw: unknown): ()
             local wId = list[slot] or GameConfig.DEFAULT_LOADOUT[slot]
             ClientState.Profile.equippedLoadout[slot] = wId
             local box = ClientState.SlotAmmo[slot]
-            if box == nil or box.weaponId ~= wId then
+            local swapped = box == nil or box.weaponId ~= wId
+            if swapped then
                 box = makeDefaultAmmo(wId)
                 ClientState.SlotAmmo[slot] = box
             end
+            local prevMag = box.mag
             if ammoArr ~= nil and typeof(ammoArr[slot]) == "number" then
                 box.mag = ammoArr[slot]
             end
             if resArr ~= nil and typeof(resArr[slot]) == "number" then
                 box.reserve = resArr[slot]
             end
-            box.isReloading = false
+            if swapped or box.mag > prevMag then
+                box.isReloading = false
+                box.reloadEndTime = 0
+            elseif srvReloadSlot == slot and srvReloadRem > 0.02 then
+                box.isReloading = true
+                box.reloadEndTime = now + srvReloadRem
+            elseif not (box.isReloading and now < box.reloadEndTime) then
+                box.isReloading = false
+            end
         end
     end
     if typeof(data.swapsUsed) == "number" then
@@ -400,6 +415,7 @@ function ClientState.ApplyMatchState(raw: unknown): ()
     ClientState.Match.isMatchPoint = data.isMatchPoint == true
     ClientState.Match.isSuddenDeath = data.isSuddenDeath == true
     ClientState.Match.isBeginner2v2 = data.isBeginner2v2 == true
+    ClientState.Match.botName = if typeof(data.botName) == "string" then data.botName else ""
 
     local lp = Players.LocalPlayer
     if lp ~= nil then

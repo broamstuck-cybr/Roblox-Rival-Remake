@@ -65,7 +65,23 @@ export type CombatHooks = {
     ) -> (),
     HealPlayer: (player: Player, amount: number) -> (),
     AreEnemies: (a: Player, b: Player) -> boolean,
-    DamageWorldProp: (attacker: Player, part: BasePart, amount: number, hitPos: Vector3) -> boolean,
+    DamageWorldProp: (
+        attacker: Player,
+        part: BasePart,
+        amount: number,
+        hitPos: Vector3,
+        isHeadshot: boolean?,
+        weaponSpec: WeaponConfig.WeaponSpec?
+    ) -> boolean,
+    DamageBotsInRadius: ((
+        attacker: Player,
+        center: Vector3,
+        radius: number,
+        maxDamage: number,
+        weaponSpec: WeaponConfig.WeaponSpec,
+        statusEffect: string?,
+        statusDuration: number?
+    ) -> ())?,
     SpawnSpearPickup: (owner: Player, pos: Vector3, normal: Vector3) -> (),
 }
 
@@ -77,6 +93,11 @@ local activeSmokeClouds: { SmokeCloudZone } = {}
 local activeFirePools: { FirePoolZone } = {}
 local hooks: CombatHooks? = nil
 local heartbeatConn: RBXScriptConnection? = nil
+
+local projRayParams = RaycastParams.new()
+projRayParams.FilterType = Enum.RaycastFilterType.Exclude
+local losRayParams = RaycastParams.new()
+losRayParams.FilterType = Enum.RaycastFilterType.Exclude
 
 local function getCharacterFromPart(part: Instance?): (Model?, Player?)
     local cur = part
@@ -162,8 +183,6 @@ local function detonateExplosion(proj: ActiveProjectile, center: Vector3, normal
             if target ~= proj.owner and not cb.AreEnemies(proj.owner, target) then
                 continue
             end
-            local rayParams = RaycastParams.new()
-            rayParams.FilterType = Enum.RaycastFilterType.Exclude
             local exclude: { Instance } = {}
             if char ~= nil then
                 table.insert(exclude, char)
@@ -171,10 +190,10 @@ local function detonateExplosion(proj: ActiveProjectile, center: Vector3, normal
             if proj.owner.Character ~= nil then
                 table.insert(exclude, proj.owner.Character)
             end
-            rayParams.FilterDescendantsInstances = exclude
+            losRayParams.FilterDescendantsInstances = exclude
             local losVec = root.Position - center
             local losBlocked = if losVec.Magnitude > 0.25
-                then Workspace:Raycast(center, losVec, rayParams) ~= nil
+                then Workspace:Raycast(center, losVec, losRayParams) ~= nil
                 else false
             if losBlocked then
                 continue
@@ -245,6 +264,28 @@ local function detonateExplosion(proj: ActiveProjectile, center: Vector3, normal
                 proj.spec.bypassRiotShield,
                 proj.spec.bypassKatanaDeflect
             )
+        end
+    end
+
+    if cb.DamageBotsInRadius ~= nil and radius > 0 then
+        if proj.weaponId == "flashbang" then
+            cb.DamageBotsInRadius(proj.owner, center, radius, 0, proj.spec, "Blind", BallisticsConfig.FLASHBANG_BLIND_SEC)
+        elseif proj.weaponId == "freeze_ray" then
+            cb.DamageBotsInRadius(proj.owner, center, radius, 0, proj.spec, "Freeze", BallisticsConfig.FREEZE_RAY_FREEZE_SEC)
+        elseif proj.weaponId == "elixir" then
+            cb.DamageBotsInRadius(proj.owner, center, radius, 0, proj.spec, "Burn", 4.0)
+        else
+            local botSplash = proj.spec.damage
+            if proj.weaponId == "grenade" then
+                botSplash = 75
+            elseif proj.weaponId == "molotov" then
+                botSplash = BallisticsConfig.MOLOTOV_SPLASH_DAMAGE
+            elseif proj.weaponId == "exogun" then
+                local travelDist = (center - proj.spawnPos).Magnitude
+                botSplash = CombatMath.ComputeDropoffDamage(proj.spec, travelDist, false)
+            end
+            local botStatus = if proj.weaponId == "molotov" or proj.weaponId == "flare_gun" then "Burn" else nil
+            cb.DamageBotsInRadius(proj.owner, center, radius, botSplash, proj.spec, botStatus, if botStatus ~= nil then 2.0 else nil)
         end
     end
 end
@@ -465,6 +506,9 @@ function ProjectileService.Start(): ()
                             end
                         end
                     end
+                    if cb.DamageBotsInRadius ~= nil then
+                        cb.DamageBotsInRadius(fp.owner, fp.pos, fp.radius, fp.dps * 0.25, WeaponConfig.GetOrError("molotov"), "Burn", 2.0)
+                    end
                 end
             end
         end
@@ -510,20 +554,18 @@ function ProjectileService.Start(): ()
                 continue
             end
 
-            local params = RaycastParams.new()
-            params.FilterType = Enum.RaycastFilterType.Exclude
             local ignoreList: { Instance } = {}
             if proj.owner.Character ~= nil and proj.ageSec < 0.25 then
                 table.insert(ignoreList, proj.owner.Character)
             end
-            params.FilterDescendantsInstances = ignoreList
+            projRayParams.FilterDescendantsInstances = ignoreList
 
             local radius = proj.behavior.hitboxRadiusStuds
             local hitResult: RaycastResult? = nil
             if radius > 0.1 then
-                hitResult = Workspace:Spherecast(proj.pos, radius, delta, params)
+                hitResult = Workspace:Spherecast(proj.pos, radius, delta, projRayParams)
             else
-                hitResult = Workspace:Raycast(proj.pos, delta, params)
+                hitResult = Workspace:Raycast(proj.pos, delta, projRayParams)
             end
 
             if hitResult == nil then
@@ -595,13 +637,31 @@ function ProjectileService.Start(): ()
                     continue
                 end
             elseif hitModel ~= nil and cb ~= nil and hitInst:IsA("BasePart") then
-                -- Non-player humanoid (e.g. Shooting Range dummy)
-                cb.DamageWorldProp(proj.owner, hitInst, proj.spec.damage, hitPos)
+                -- Non-player humanoid (Duel Bot or Shooting Range dummy)
+                local isHead = hitInst.Name == "Head"
+                local wid = proj.weaponId
+                if proj.behavior.splashRadiusStuds > 0 then
+                    if wid ~= "exogun" then
+                        activeProjectiles[id] = nil
+                        detonateExplosion(proj, hitPos, hitNormal)
+                        continue
+                    end
+                end
+                local dmg = if isHead then proj.spec.criticalDamage else proj.spec.damage
+                if wid == "bow" then
+                    dmg = CombatMath.ComputeBowChargeDamage(proj.chargeRatio, isHead)
+                elseif wid == "spear" then
+                    dmg = if isHead then BallisticsConfig.SPEAR_THROW_CRIT else BallisticsConfig.SPEAR_THROW_DAMAGE
+                elseif wid == "exogun" then
+                    local travelDist = (hitPos - proj.spawnPos).Magnitude
+                    dmg = CombatMath.ComputeDropoffDamage(proj.spec, travelDist, isHead)
+                end
+                cb.DamageWorldProp(proj.owner, hitInst, dmg, hitPos, isHead, proj.spec)
                 activeProjectiles[id] = nil
-                Remotes.Get("ProjectileImpact"):FireAllClients(id, hitPos, hitNormal, proj.weaponId, 1)
+                Remotes.Get("ProjectileImpact"):FireAllClients(id, hitPos, hitNormal, wid, 1)
                 continue
             elseif hitInst:IsA("BasePart") and cb ~= nil then
-                cb.DamageWorldProp(proj.owner, hitInst, proj.spec.damage, hitPos)
+                cb.DamageWorldProp(proj.owner, hitInst, proj.spec.damage, hitPos, false, proj.spec)
             end
 
             -- World surface hit

@@ -29,8 +29,10 @@ local shakeSpring = Spring.new(4, 180, 14, 8)
 local currentFov = 95
 local hitStopUntil = 0
 local lastAppliedCamRecoil = Vector3.zero
+local lastAppliedCamShake = Vector3.zero
 local currentChargeRatio = 0
 local isMinigunSpinning = false
+local lastCameraMode: Enum.CameraMode? = nil
 
 local vmModel: Model? = nil
 local builtWeaponKey = ""
@@ -147,6 +149,12 @@ local function updateCameraRenderStep(dt: number): ()
 
     -- Spectate override
     if updateSpectateSubject() then
+        if lastCameraMode ~= Enum.CameraMode.Classic then
+            lastCameraMode = Enum.CameraMode.Classic
+            localPlayer.CameraMode = Enum.CameraMode.Classic
+            localPlayer.CameraMinZoomDistance = 4
+            localPlayer.CameraMaxZoomDistance = 14
+        end
         cam.FieldOfView = settings.fovNonScoped
         return
     else
@@ -165,6 +173,26 @@ local function updateCameraRenderStep(dt: number): ()
 
     local isEmoting = os.clock() < ClientState.IsEmotingUntil
     local using3P = ClientState.IsThirdPerson or isEmoting
+    local uiOverlayOpen = ClientState.IsMenuOpen
+        or ClientState.Match.phase == "MapVote"
+        or ClientState.Match.phase == "RankedBan"
+        or ClientState.Match.phase == "LoadoutPick"
+
+    -- Enforce authentic RIVALS First-Person CameraMode (unlock cleanly for 3P / Menus / Spectate)
+    local desiredCamMode = if using3P or uiOverlayOpen
+        then Enum.CameraMode.Classic
+        else Enum.CameraMode.LockFirstPerson
+    if lastCameraMode ~= desiredCamMode then
+        lastCameraMode = desiredCamMode
+        localPlayer.CameraMode = desiredCamMode
+        if desiredCamMode == Enum.CameraMode.LockFirstPerson then
+            localPlayer.CameraMinZoomDistance = 0.5
+            localPlayer.CameraMaxZoomDistance = 0.5
+        else
+            localPlayer.CameraMinZoomDistance = 0.5
+            localPlayer.CameraMaxZoomDistance = if using3P then 12 else 0.5
+        end
+    end
 
     -- FOV lerp (Crosshair-Zoom ADS vs Scoped FOV)
     local targetFov = settings.fovNonScoped
@@ -180,17 +208,21 @@ local function updateCameraRenderStep(dt: number): ()
     currentFov += (targetFov - currentFov) * math.clamp(dt * 18, 0, 1)
     cam.FieldOfView = currentFov
 
-    -- Camera recoil & shake delta (Camera.Value + 1 priority prevents CameraModule fight)
+    -- Camera recoil & shake delta (Camera.Value + 1 priority prevents CameraModule fight & permanent aim drift)
     local recoilVec = recoilSpring:Update(dt)
     local shakeVec = shakeSpring:Update(dt)
     local recoilDelta = recoilVec - lastAppliedCamRecoil
     lastAppliedCamRecoil = recoilVec
+    local shakeDelta = shakeVec - lastAppliedCamShake
+    lastAppliedCamShake = shakeVec
 
-    if math.abs(recoilDelta.X) > 1e-5 or math.abs(recoilDelta.Y) > 1e-5 then
-        local pitch = recoilDelta.Y
-        local yaw = recoilDelta.X
-        local lookCf = cam.CFrame
-        cam.CFrame = lookCf * CFrame.Angles(pitch, yaw, 0)
+    local deltaPitch = recoilDelta.Y + shakeDelta.Y
+    local deltaYaw = recoilDelta.X + shakeDelta.X
+    if math.abs(deltaPitch) > 1e-5 or math.abs(deltaYaw) > 1e-5 then
+        local lookY = cam.CFrame.LookVector.Y
+        local curPitch = math.asin(math.clamp(lookY, -0.999, 0.999))
+        local clampedDeltaPitch = math.clamp(curPitch + deltaPitch, math.rad(-80), math.rad(80)) - curPitch
+        cam.CFrame = cam.CFrame * CFrame.Angles(clampedDeltaPitch, deltaYaw, 0)
     end
 
     if using3P and root ~= nil and root:IsA("BasePart") and char ~= nil then
@@ -211,9 +243,11 @@ local function updateCameraRenderStep(dt: number): ()
             hum.CameraOffset = Vector3.new(0, dipY, 0)
         end
         local roll = MovementController.GetCameraRollRad() + shakeVec.Z
-        local hitPunch = if os.clock() < hitStopUntil then shakeVec.X * 0.6 else 0
-        if math.abs(roll) > 1e-4 or math.abs(shakeVec.X) > 1e-4 or math.abs(shakeVec.Y) > 1e-4 or hitPunch ~= 0 then
-            cam.CFrame = cam.CFrame * CFrame.Angles(shakeVec.Y + hitPunch, shakeVec.X, roll)
+        if os.clock() < hitStopUntil then
+            roll += shakeVec.X * 0.35
+        end
+        if math.abs(roll) > 1e-4 then
+            cam.CFrame = cam.CFrame * CFrame.Angles(0, 0, roll)
         end
     end
 end

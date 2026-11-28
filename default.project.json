@@ -1,6 +1,6 @@
 {
   "name": "RivalsRemake",
-  "emitLegacyScripts": false,
+  "emitLegacyScripts": true,
   "tree": {
     "$className": "DataModel",
     "ReplicatedStorage": {

@@ -1,18 +1,23 @@
 --!strict
+local CollectionService = game:GetService("CollectionService")
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
 
 local ArchKit = require("./ArchKit")
+local CombatMath = require("../ReplicatedStorage/Shared/CombatMath")
 local CombatService = require("./CombatService")
 local DataService = require("./DataService")
 local GameConfig = require("../ReplicatedStorage/Shared/GameConfig")
+local MapKit = require("./Maps/MapKit")
 local MapRegistry = require("../ReplicatedStorage/Shared/MapRegistry")
 local ProjectileService = require("./ProjectileService")
 local RankedConfig = require("../ReplicatedStorage/Shared/RankedConfig")
 local Remotes = require("../ReplicatedStorage/Shared/Remotes")
 local WeaponConfig = require("../ReplicatedStorage/Shared/WeaponConfig")
+local WeaponModels = require("../ReplicatedStorage/Shared/WeaponModels")
 
-export type MatchPhase = "Lobby" | "RankedBan" | "MapVote" | "LoadoutPick" | "Combat" | "RoundEnd" | "MatchEnd"
+export type MatchPhase = "Lobby" | "RankedBan" | "MapVote" | "LoadoutPick" | "RoundCountdown" | "Combat" | "RoundEnd" | "MatchEnd"
 
 type ActiveMatch = {
     matchId: string,
@@ -37,6 +42,17 @@ type ActiveMatch = {
     roundNumber: number,
     isSuddenDeath: boolean,
     isMatchPoint: boolean,
+    hasBotOpponent: boolean,
+    botName: string,
+    botTarget: CombatService.DuelBotTarget?,
+    botKills: number,
+    botNextFireAt: number,
+    botStrafeSign: number,
+    botNextStrafeAt: number,
+    botMag: number,
+    botReloadUntil: number,
+    readyPlayers: { [Player]: boolean },
+    countdownLastSec: number,
 }
 
 local MatchService = {}
@@ -51,6 +67,17 @@ local currentMatch: ActiveMatch? = nil
 local lastHazardHitAt: { [Player]: number? } = {}
 local loopStarted = false
 
+local botRayParams = RaycastParams.new()
+botRayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+local SOLO_BOT_DUEL_MODES: { [string]: boolean } = {
+    ["1v1"] = true,
+    play_solo = true,
+    default_duel = true,
+    swift_standoff = true,
+    bunny_sniping = true,
+}
+
 local function getMatchPlayerList(match: ActiveMatch): { Player }
     local list: { Player } = {}
     for player in match.teamsByPlayer do
@@ -61,10 +88,30 @@ local function getMatchPlayerList(match: ActiveMatch): { Player }
     return list
 end
 
+local function setArenaBarriers(arena: ArchKit.ArenaRef, active: boolean): ()
+    for _, bar in arena.barriers do
+        bar.CanCollide = active
+        bar.Transparency = if active then 0.55 else 1
+    end
+end
+
+local function destroyDuelBot(match: ActiveMatch): ()
+    if match.botTarget ~= nil then
+        if match.botTarget.model.Parent ~= nil then
+            match.botTarget.model:Destroy()
+        end
+        match.botTarget = nil
+    end
+    CombatService.ClearDuelBots()
+end
+
 local function broadcastMatchState(match: ActiveMatch): ()
     local teamsSummary: { [string]: number } = {}
     for p, team in match.teamsByPlayer do
         teamsSummary[tostring(p.UserId)] = team
+    end
+    if match.hasBotOpponent then
+        teamsSummary["-1"] = 2
     end
     local payload = {
         phase = match.phase,
@@ -84,10 +131,14 @@ local function broadcastMatchState(match: ActiveMatch): ()
         isMatchPoint = match.isMatchPoint,
         isBeginner2v2 = match.mode.id == "beginner_2v2",
         allowThirdPerson = match.mode.allowThirdPerson,
+        botName = if match.hasBotOpponent then match.botName else "",
         kills = {},
     }
     for p, k in match.killsByPlayer do
         payload.kills[tostring(p.UserId)] = k
+    end
+    if match.hasBotOpponent then
+        payload.kills["-1"] = match.botKills
     end
     for _, p in getMatchPlayerList(match) do
         Remotes.Get("MatchState"):FireClient(p, payload)
@@ -121,6 +172,13 @@ end
 
 local function returnAllToLobby(match: ActiveMatch): ()
     local wd = worldDataRef
+    destroyDuelBot(match)
+    if wd ~= nil then
+        local arena = wd.arenas[match.mapId]
+        if arena ~= nil then
+            setArenaBarriers(arena, false)
+        end
+    end
     CombatService.SetActiveMatchContext(nil)
     ProjectileService.ClearAll()
     if applyLobbyLightingCb ~= nil then
@@ -283,6 +341,14 @@ local function checkRoundWinner(match: ActiveMatch): number?
             end
         end
     end
+    if match.hasBotOpponent and match.botTarget ~= nil and not match.botTarget.dead then
+        local botTeam = match.botTarget.team
+        if not aliveTeams[botTeam] then
+            aliveTeams[botTeam] = true
+            aliveTeamCount += 1
+            lastAliveTeam = botTeam
+        end
+    end
     if aliveTeamCount == 1 then
         return lastAliveTeam
     elseif aliveTeamCount == 0 then
@@ -363,8 +429,8 @@ local function onPlayerEliminated(
     end
 
     Remotes.Get("KillfeedEvent"):FireAllClients({
-        killerUserId = if killer ~= nil then killer.UserId else 0,
-        killerName = if killer ~= nil then killer.DisplayName else "Hazard",
+        killerUserId = if killer ~= nil then killer.UserId elseif match.hasBotOpponent then -1 else 0,
+        killerName = if killer ~= nil then killer.DisplayName elseif match.hasBotOpponent then match.botName else "Hazard",
         victimUserId = victim.UserId,
         victimName = victim.DisplayName,
         weaponId = weaponId,
@@ -372,6 +438,9 @@ local function onPlayerEliminated(
         isWallbang = false,
         isAssist = assistPlayer ~= nil,
     })
+    if killer == nil and match.hasBotOpponent then
+        match.botKills += 1
+    end
 
     if match.mode.id == "tdm" or match.mode.id == "ffa" then
         if killer ~= nil and killer ~= victim then
@@ -437,10 +506,79 @@ local function onPlayerEliminated(
 
     local winner = checkRoundWinner(match)
     if winner ~= nil then
+        CombatService.SetCombatAllowed(false)
         if match.mode.isArcade and match.mode.pointsToWin > 0 then
             finishMatch(match, winner)
             return
         end
+        match.scoresByTeam[winner] = (match.scoresByTeam[winner] or 0) + 1
+        if match.scoresByTeam[winner] >= match.mode.roundsToWin then
+            finishMatch(match, winner)
+        else
+            match.phase = "RoundEnd"
+            match.phaseEndsAt = os.clock() + GameConfig.ROUND_END_INTERMISSION_SEC
+            local maxScore = 0
+            local tiedTop = true
+            for _, sc in match.scoresByTeam do
+                if sc > maxScore then
+                    maxScore = sc
+                end
+            end
+            for _, sc in match.scoresByTeam do
+                if sc ~= maxScore then
+                    tiedTop = false
+                end
+            end
+            match.isMatchPoint = maxScore >= (match.mode.roundsToWin - 1)
+            match.isSuddenDeath = match.isMatchPoint and tiedTop
+            Remotes.Get("RoundBanner"):FireAllClients({
+                title = if match.isSuddenDeath then "SUDDEN DEATH" elseif match.isMatchPoint then "MATCH POINT" else `ROUND {match.roundNumber} COMPLETE`,
+                subtitle = if winner == 2 and match.hasBotOpponent then `{match.botName} wins the round` else `Team {winner} wins the round`,
+                accentHex = if match.isSuddenDeath then GameConfig.PALETTE.healthLowRed else GameConfig.PALETTE.keysGold,
+                durationSec = GameConfig.ROUND_END_INTERMISSION_SEC,
+            })
+            broadcastMatchState(match)
+        end
+    end
+end
+
+local function onBotEliminated(
+    match: ActiveMatch,
+    killer: Player?,
+    weaponId: string,
+    isHeadshot: boolean
+): ()
+    if match.phase ~= "Combat" then
+        return
+    end
+    if killer ~= nil then
+        match.killsByPlayer[killer] = (match.killsByPlayer[killer] or 0) + 1
+        DataService.RecordElimination(killer, weaponId, isHeadshot)
+    end
+    Remotes.Get("KillfeedEvent"):FireAllClients({
+        killerUserId = if killer ~= nil then killer.UserId else 0,
+        killerName = if killer ~= nil then killer.DisplayName else "Player",
+        victimUserId = -1,
+        victimName = match.botName,
+        weaponId = weaponId,
+        isHeadshot = isHeadshot,
+        isWallbang = false,
+        isAssist = false,
+    })
+
+    if match.botTarget ~= nil and match.botTarget.model.Parent ~= nil then
+        for _, desc in match.botTarget.model:GetDescendants() do
+            if desc:IsA("BasePart") then
+                desc.Transparency = 1
+                desc.CanCollide = false
+                desc.CanQuery = false
+            end
+        end
+    end
+
+    local winner = checkRoundWinner(match)
+    if winner ~= nil then
+        CombatService.SetCombatAllowed(false)
         match.scoresByTeam[winner] = (match.scoresByTeam[winner] or 0) + 1
         if match.scoresByTeam[winner] >= match.mode.roundsToWin then
             finishMatch(match, winner)
@@ -472,23 +610,280 @@ local function onPlayerEliminated(
     end
 end
 
-local function startCombatRound(match: ActiveMatch): ()
-    match.phase = "Combat"
-    match.phaseEndsAt = os.clock() + match.mode.roundTimerSec
+local function spawnDuelBotForRound(match: ActiveMatch): ()
+    destroyDuelBot(match)
+    if not match.hasBotOpponent then
+        return
+    end
+    local wd = worldDataRef
+    if wd == nil then
+        return
+    end
+    local arena = wd.arenas[match.mapId]
+    if arena == nil then
+        return
+    end
+    local spawnList = if #arena.teamBSpawns > 0 then arena.teamBSpawns else arena.teamASpawns
+    if #spawnList == 0 then
+        return
+    end
+    local spawnCf = spawnList[1].CFrame + Vector3.new(0, 0.2, 0)
+    local maxHp = if match.mode.id == "swift_standoff" then GameConfig.SWIFT_STANDOFF_HP else match.mode.maxHealth
+    local botWeaponId = if match.mode.id == "bunny_sniping"
+        then "sniper"
+        elseif match.mode.id == "swift_standoff" then "revolver"
+        else "assault_rifle"
+
+    local botModel, botHum, botRoot = MapKit.BuildBlockyNpc(
+        arena.folder,
+        spawnCf,
+        "RivalsDuelBot",
+        MapKit.COL.ENEMY_RED,
+        Color3.fromRGB(240, 206, 178),
+        MapKit.COL.SLATE_DARK,
+        maxHp,
+        nil
+    )
+    botModel:SetAttribute("Team", 2)
+    botModel:SetAttribute("BotName", match.botName)
+    CollectionService:AddTag(botModel, "RivalsDuelBot")
+
+    -- Equip visible 3D world weapon rigidly inside bot model
+    local rightArm = botModel:FindFirstChild("RightArm")
+    if rightArm ~= nil and rightArm:IsA("BasePart") then
+        local wm = WeaponModels.BuildWorldModel(botWeaponId, nil, nil, nil)
+        wm.Name = "BotWeapon"
+        wm:PivotTo(rightArm.CFrame * CFrame.new(0, -0.55, -0.65) * CFrame.Angles(math.rad(-8), 0, 0))
+        for _, desc in wm:GetDescendants() do
+            if desc:IsA("BasePart") then
+                desc.Anchored = true
+                desc.CanCollide = false
+                desc.CanQuery = false
+            end
+        end
+        wm.Parent = botModel
+    end
+
+    local headInst = botModel:FindFirstChild("Head")
+    local headPart = if headInst ~= nil and headInst:IsA("BasePart") then headInst else botRoot
+    local hpLbl = MapKit.AddBillboard(botRoot, `{match.botName} • {maxHp} HP`, MapKit.COL.ENEMY_RED, 4.4)
+
+    local target: CombatService.DuelBotTarget = {
+        id = "bot_1",
+        name = match.botName,
+        team = 2,
+        model = botModel,
+        humanoid = botHum,
+        rootPart = botRoot,
+        headPart = headPart,
+        hpLabel = hpLbl,
+        hp = maxHp,
+        maxHp = maxHp,
+        dead = false,
+        frozenUntil = 0,
+        slowUntil = 0,
+        burnUntil = 0,
+        burnDps = 0,
+        burnAttacker = nil,
+        blindUntil = 0,
+        weaponId = botWeaponId,
+        onEliminated = function(killer, wId, isHs)
+            onBotEliminated(match, killer, wId, isHs)
+        end,
+    }
+    match.botTarget = target
+    match.botMag = 16
+    match.botReloadUntil = 0
+    match.botNextFireAt = os.clock() + 0.65
+    match.botNextStrafeAt = os.clock() + 1.2
+    match.botStrafeSign = if math.random() < 0.5 then -1 else 1
+    CombatService.RegisterDuelBot(target)
+end
+
+local function stepDuelBotAI(match: ActiveMatch, dt: number, now: number): ()
+    local bot = match.botTarget
+    if bot == nil or bot.dead or bot.model.Parent == nil then
+        return
+    end
+    if now < bot.frozenUntil then
+        return
+    end
+
+    -- Locate nearest alive human opponent
+    local targetPlayer: Player? = nil
+    local targetRoot: BasePart? = nil
+    local targetHead: BasePart? = nil
+    local bestDist = math.huge
+    for _, plr in getMatchPlayerList(match) do
+        if match.aliveByPlayer[plr] and plr.Character ~= nil then
+            local r = plr.Character:FindFirstChild("HumanoidRootPart")
+            if r ~= nil and r:IsA("BasePart") then
+                local d = (r.Position - bot.rootPart.Position).Magnitude
+                if d < bestDist then
+                    bestDist = d
+                    targetPlayer = plr
+                    targetRoot = r
+                    local h = plr.Character:FindFirstChild("Head")
+                    targetHead = if h ~= nil and h:IsA("BasePart") then h else r
+                end
+            end
+        end
+    end
+    if targetPlayer == nil or targetRoot == nil or targetHead == nil then
+        return
+    end
+
+    local curPos = bot.rootPart.Position
+    local toTarget = Vector3.new(targetRoot.Position.X - curPos.X, 0, targetRoot.Position.Z - curPos.Z)
+    local flatDist = toTarget.Magnitude
+    local flatDir = if flatDist > 0.1 then toTarget / flatDist else Vector3.zAxis
+
+    if now >= match.botNextStrafeAt then
+        match.botNextStrafeAt = now + 0.9 + math.random() * 1.1
+        match.botStrafeSign = -match.botStrafeSign
+    end
+
+    local rightVec = Vector3.new(-flatDir.Z, 0, flatDir.X)
+    local moveVec = rightVec * match.botStrafeSign * 0.85
+    if flatDist > 52 then
+        moveVec += flatDir * 0.95
+    elseif flatDist < 22 then
+        moveVec -= flatDir * 0.65
+    else
+        moveVec += flatDir * 0.2
+    end
+    if moveVec.Magnitude > 0.05 then
+        moveVec = moveVec.Unit
+    end
+
+    local speed = if now < bot.slowUntil then 9.5 else 18.5
+    local stepVec = moveVec * (speed * dt)
+
+    local exclude: { Instance } = { bot.model }
+    if targetPlayer.Character ~= nil then
+        table.insert(exclude, targetPlayer.Character)
+    end
+    botRayParams.FilterDescendantsInstances = exclude
+
+    -- Obstacle check ahead so bot never clips through walls
+    if stepVec.Magnitude > 0.01 then
+        local wallHit = Workspace:Raycast(curPos, stepVec.Unit * (stepVec.Magnitude + 2.2), botRayParams)
+        if wallHit ~= nil then
+            match.botStrafeSign = -match.botStrafeSign
+            stepVec = Vector3.zero
+        end
+    end
+
+    local nextXZ = Vector3.new(curPos.X + stepVec.X, curPos.Y, curPos.Z + stepVec.Z)
+    local floorHit = Workspace:Raycast(nextXZ + Vector3.new(0, 4.5, 0), Vector3.new(0, -14, 0), botRayParams)
+    local groundY = if floorHit ~= nil then floorHit.Position.Y + 3.0 else curPos.Y
+    local hopOffset = math.max(0, math.sin(now * 2.4) - 0.72) * 3.8
+    local nextPos = Vector3.new(nextXZ.X, groundY + hopOffset, nextXZ.Z)
+
+    local lookGoal = Vector3.new(targetRoot.Position.X, nextPos.Y, targetRoot.Position.Z)
+    if (lookGoal - nextPos).Magnitude > 0.1 then
+        bot.model:PivotTo(CFrame.lookAt(nextPos, lookGoal))
+    end
+
+    -- Firing logic (fair telegraphed bursts with LOS check + reload pauses)
+    if now < bot.blindUntil or now < match.botReloadUntil or now < match.botNextFireAt then
+        return
+    end
+    local shootOrigin = bot.headPart.Position + flatDir * 0.6
+    local aimTarget = targetHead.Position - Vector3.new(0, 0.55, 0)
+    local aimDelta = aimTarget - shootOrigin
+    local aimDist = aimDelta.Magnitude
+    if aimDist < 0.5 or aimDist > 260 then
+        return
+    end
+    local losHit = Workspace:Raycast(shootOrigin, aimDelta, botRayParams)
+    if losHit ~= nil then
+        return
+    end
+
+    local wSpec = WeaponConfig.GetOrError(bot.weaponId)
+    local botCadence = if bot.weaponId == "sniper" then 1.85 elseif bot.weaponId == "revolver" then 0.85 else 0.34
+    match.botNextFireAt = now + botCadence + math.random() * 0.12
+    match.botMag -= 1
+    if match.botMag <= 0 then
+        match.botMag = 16
+        match.botReloadUntil = now + 1.65
+    end
+
+    local spreadDeg = if bot.weaponId == "sniper" then 2.6 else 4.2
+    local shotDir = CombatMath.ApplySpreadToDirection(aimDelta.Unit, spreadDeg, math.floor(now * 10000))
+    local endPos = shootOrigin + shotDir * math.min(aimDist + 6, 220)
+    local targetVel = Vector3.new(targetRoot.AssemblyLinearVelocity.X, 0, targetRoot.AssemblyLinearVelocity.Z).Magnitude
+    local hitChance = math.clamp(0.46 - (targetVel * 0.008) - (aimDist * 0.0012), 0.12, 0.52)
+    local hitPlayer = math.random() < hitChance
+    if hitPlayer then
+        local isHs = math.random() < 0.16
+        local dmg = CombatMath.ComputeDropoffDamage(wSpec, aimDist, isHs) * 0.72
+        endPos = if isHs then targetHead.Position else targetRoot.Position
+        CombatService.ApplyBotDamageToPlayer(bot, targetPlayer, wSpec, dmg, isHs, endPos)
+    end
+    Remotes.Get("WeaponFx"):FireAllClients(-1, wSpec.id, shootOrigin, endPos, -shotDir, hitPlayer, false, false)
+end
+
+local function startRoundCountdown(match: ActiveMatch): ()
+    CombatService.ClearDeployablesForRound()
+    CombatService.SetCombatAllowed(false)
+    table.clear(match.readyPlayers)
     if applyMapLightingCb ~= nil then
         applyMapLightingCb(match.mapId)
     end
     spawnPlayersInArena(match)
+    spawnDuelBotForRound(match)
+
+    local wd = worldDataRef
+    if wd ~= nil then
+        local arena = wd.arenas[match.mapId]
+        if arena ~= nil then
+            setArenaBarriers(arena, true)
+        end
+    end
+
+    match.phase = "RoundCountdown"
+    match.phaseEndsAt = os.clock() + 2.5
+    match.countdownLastSec = 3
+    Remotes.Get("RoundBanner"):FireAllClients({
+        title = `ROUND {match.roundNumber}`,
+        subtitle = "GET READY — 3...",
+        accentHex = GameConfig.PALETTE.keysGold,
+        durationSec = 1.0,
+    })
     broadcastMatchState(match)
 end
 
-local function startMatch(queueId: string, participants: { Player }): ()
+local function startCombatPhase(match: ActiveMatch): ()
+    local wd = worldDataRef
+    if wd ~= nil then
+        local arena = wd.arenas[match.mapId]
+        if arena ~= nil then
+            setArenaBarriers(arena, false)
+        end
+    end
+    match.phase = "Combat"
+    match.phaseEndsAt = os.clock() + match.mode.roundTimerSec
+    CombatService.SetCombatAllowed(true)
+    local mapDef = MapRegistry.Get(match.mapId)
+    Remotes.Get("RoundBanner"):FireAllClients({
+        title = "FIGHT!",
+        subtitle = if mapDef ~= nil then mapDef.name else match.mapId,
+        accentHex = GameConfig.PALETTE.healthGreen,
+        durationSec = 1.25,
+    })
+    broadcastMatchState(match)
+end
+
+local function startMatch(queueId: string, participants: { Player }, withBotOpponent: boolean?): ()
     local mode = GameConfig.GetQueue(queueId)
     if mode == nil or currentMatch ~= nil or #participants == 0 then
         return
     end
+    local useBot = withBotOpponent == true or (queueId == "play_solo" and #participants == 1)
 
-    local candidateMaps = MapRegistry.GetMapsForMode(mode.displayName)
+    local candidateMaps = MapRegistry.GetMapsForMode(if useBot then "1v1" else mode.displayName)
     local proposed: { string } = {}
     for i = 1, math.min(3, #candidateMaps) do
         table.insert(proposed, candidateMaps[i].id)
@@ -497,15 +892,16 @@ local function startMatch(queueId: string, participants: { Player }): ()
         table.insert(proposed, "arena")
     end
 
+    local effectiveTeamCount = if useBot then 2 else math.max(1, mode.teamCount)
     local teamsByPlayer: { [Player]: number } = {}
     local scoresByTeam: { number } = {}
-    for t = 1, math.max(1, mode.teamCount) do
+    for t = 1, effectiveTeamCount do
         scoresByTeam[t] = 0
     end
     for idx, p in participants do
-        local team = if mode.teamCount <= 1
+        local team = if useBot or effectiveTeamCount <= 1
             then 1
-            else ((idx - 1) % mode.teamCount) + 1
+            else ((idx - 1) % effectiveTeamCount) + 1
         teamsByPlayer[p] = team
         playerQueueId[p] = nil
     end
@@ -540,6 +936,17 @@ local function startMatch(queueId: string, participants: { Player }): ()
         roundNumber = 1,
         isSuddenDeath = false,
         isMatchPoint = false,
+        hasBotOpponent = useBot,
+        botName = "RIVALS Bot",
+        botTarget = nil,
+        botKills = 0,
+        botNextFireAt = 0,
+        botStrafeSign = 1,
+        botNextStrafeAt = 0,
+        botMag = 16,
+        botReloadUntil = 0,
+        readyPlayers = {},
+        countdownLastSec = 3,
     }
     for _, p in participants do
         match.gunGameStepByPlayer[p] = 1
@@ -552,6 +959,7 @@ local function startMatch(queueId: string, participants: { Player }): ()
         isRanked = mode.isRanked,
         isShieldSurge = mode.id == "shield_surge",
         isBeginner2v2 = mode.id == "beginner_2v2",
+        isCombatAllowed = false,
         maxHealth = mode.maxHealth,
         teamsByPlayer = match.teamsByPlayer,
         bannedWeapons = match.bannedWeapons,
@@ -604,6 +1012,30 @@ local function handleQueueJoin(player: Player, rawQueueId: unknown): ()
     if currentMatch ~= nil then
         return
     end
+
+    -- Instant solo/lobby Shooting Range teleport (zero 8-player deadlock)
+    if rawQueueId == "shooting_range" then
+        local prevId = playerQueueId[player]
+        if prevId ~= nil and queues[prevId] ~= nil then
+            local idx = table.find(queues[prevId], player)
+            if idx ~= nil then
+                table.remove(queues[prevId], idx)
+            end
+        end
+        playerQueueId[player] = nil
+        broadcastQueueState()
+        local lob = MapRegistry.Lobby.originOffset
+        teleportPlayerToCFrame(player, CFrame.new(lob.X, lob.Y + 3.2, lob.Z - 34))
+        CombatService.ResetPlayerForRound(player, nil, GameConfig.DUEL_MAX_HEALTH)
+        Remotes.Get("RoundBanner"):FireClient(player, {
+            title = "SHOOTING RANGE",
+            subtitle = "Shoot dummies or press [Q] near Trash Cans to try any weapon",
+            accentHex = GameConfig.PALETTE.allyCyan,
+            durationSec = 3.2,
+        })
+        return
+    end
+
     if cfg.isRanked then
         local ok, reason = DataService.CheckRankedEligibility(player)
         if not ok then
@@ -643,8 +1075,15 @@ local function handleQueueJoin(player: Player, rawQueueId: unknown): ()
     playerQueueId[player] = rawQueueId
     broadcastQueueState()
 
+    local soloBotEligible = #Players:GetPlayers() == 1 and SOLO_BOT_DUEL_MODES[rawQueueId] == true
     local requiredPlayers = math.max(1, cfg.teamCount * cfg.playersPerTeam)
-    if rawQueueId == "play_solo" or #queues[rawQueueId] >= requiredPlayers then
+    if rawQueueId == "play_solo" or soloBotEligible then
+        local idx = table.find(queues[rawQueueId], player)
+        if idx ~= nil then
+            table.remove(queues[rawQueueId], idx)
+        end
+        startMatch(rawQueueId, { player }, true)
+    elseif #queues[rawQueueId] >= requiredPlayers then
         local batch: { Player } = {}
         for _ = 1, math.min(requiredPlayers, #queues[rawQueueId]) do
             local p = table.remove(queues[rawQueueId], 1)
@@ -652,7 +1091,7 @@ local function handleQueueJoin(player: Player, rawQueueId: unknown): ()
                 table.insert(batch, p)
             end
         end
-        startMatch(rawQueueId, batch)
+        startMatch(rawQueueId, batch, false)
     end
 end
 
@@ -679,10 +1118,16 @@ local function handleMapVote(player: Player, rawMapId: unknown): ()
     if table.find(match.proposedMaps, rawMapId) ~= nil then
         match.mapVotes[player] = rawMapId
         local tally: { [string]: number } = {}
+        local votedCount = 0
         for _, m in match.mapVotes do
             tally[m] = (tally[m] or 0) + 1
+            votedCount += 1
         end
-        for _, p in getMatchPlayerList(match) do
+        local playersInMatch = getMatchPlayerList(match)
+        if votedCount >= #playersInMatch then
+            match.phaseEndsAt = math.min(match.phaseEndsAt, os.clock() + 0.6)
+        end
+        for _, p in playersInMatch do
             Remotes.Get("MapVoteState"):FireClient(p, {
                 candidates = match.proposedMaps,
                 counts = tally,
@@ -789,6 +1234,20 @@ local function handleLoadoutSubmit(player: Player, rawSlot: unknown, rawWeaponId
         if match.phase ~= "LoadoutPick" then
             return
         end
+        if slot == 0 and rawWeaponId == "READY" then
+            match.readyPlayers[player] = true
+            local allReady = true
+            for _, p in getMatchPlayerList(match) do
+                if not match.readyPlayers[p] then
+                    allReady = false
+                    break
+                end
+            end
+            if allReady then
+                match.phaseEndsAt = os.clock()
+            end
+            return
+        end
         if FIXED_LOADOUT_MODES[match.mode.id] then
             return
         end
@@ -870,6 +1329,10 @@ function MatchService.SetWorldData(data: ArchKit.ExportedWorldData, applyMapFn: 
     applyLobbyLightingCb = applyLobbyFn
 end
 
+function MatchService.IsPlayerInMatch(player: Player): boolean
+    return currentMatch ~= nil and currentMatch.teamsByPlayer[player] ~= nil
+end
+
 function MatchService.OnPlayerRemoving(player: Player): ()
     handleQueueLeave(player)
     lastHazardHitAt[player] = nil
@@ -929,21 +1392,23 @@ local function stepLobbyDuelPads(now: number): ()
                 end
             end
         end
-        local needed = math.max(1, cfg.teamCount * cfg.playersPerTeam)
+        local soloBotPad = #Players:GetPlayers() == 1 and SOLO_BOT_DUEL_MODES[pad.queueId] == true
+        local needed = if soloBotPad then 1 else math.max(1, cfg.teamCount * cfg.playersPerTeam)
         if pad.statusLabel ~= nil then
-            pad.statusLabel.Text = `{pad.label} ({#onPad}/{needed})`
+            local suffix = if soloBotPad then " (VS BOT)" else ""
+            pad.statusLabel.Text = `{pad.label}{suffix} ({#onPad}/{needed})`
         end
         if #onPad >= needed then
             local readyAt = padCooldowns[padId]
             if readyAt == nil then
-                padCooldowns[padId] = now + GameConfig.DUEL_PAD_COUNTDOWN_SEC
+                padCooldowns[padId] = now + (if soloBotPad then 1.5 else GameConfig.DUEL_PAD_COUNTDOWN_SEC)
             elseif now >= readyAt then
                 padCooldowns[padId] = nil
                 local batch: { Player } = {}
                 for i = 1, needed do
                     table.insert(batch, onPad[i])
                 end
-                startMatch(pad.queueId, batch)
+                startMatch(pad.queueId, batch, soloBotPad)
                 return
             end
         else
@@ -964,7 +1429,8 @@ function MatchService.Start(): ()
     end
     loopStarted = true
 
-    RunService.Heartbeat:Connect(function()
+    RunService.Heartbeat:Connect(function(rawDt: number)
+        local dt = math.min(rawDt, 0.05)
         local match = currentMatch
         local now = os.clock()
         if match == nil then
@@ -973,6 +1439,18 @@ function MatchService.Start(): ()
         end
         if match.phase == "Combat" then
             stepArenaHazards(match, now)
+            stepDuelBotAI(match, dt, now)
+        elseif match.phase == "RoundCountdown" then
+            local remSec = math.max(1, math.ceil(match.phaseEndsAt - now))
+            if remSec < match.countdownLastSec then
+                match.countdownLastSec = remSec
+                Remotes.Get("RoundBanner"):FireAllClients({
+                    title = `ROUND {match.roundNumber}`,
+                    subtitle = `GET READY — {remSec}...`,
+                    accentHex = GameConfig.PALETTE.keysGold,
+                    durationSec = 1.0,
+                })
+            end
         end
         if now < match.phaseEndsAt then
             return
@@ -1007,17 +1485,24 @@ function MatchService.Start(): ()
             match.phaseEndsAt = now + GameConfig.LOADOUT_PICK_SEC
             broadcastMatchState(match)
         elseif match.phase == "LoadoutPick" then
-            startCombatRound(match)
+            startRoundCountdown(match)
+        elseif match.phase == "RoundCountdown" then
+            startCombatPhase(match)
         elseif match.phase == "Combat" then
-            -- Timer expired: pick team with highest alive players / HP
+            CombatService.SetCombatAllowed(false)
+            -- Timer expired: pick team with highest alive count
             local bestTeam = 1
             local bestAlive = -1
-            for t = 1, math.max(1, match.mode.teamCount) do
+            local effectiveTeams = if match.hasBotOpponent then 2 else math.max(1, match.mode.teamCount)
+            for t = 1, effectiveTeams do
                 local aliveCount = 0
                 for _, p in getMatchPlayerList(match) do
                     if match.teamsByPlayer[p] == t and match.aliveByPlayer[p] then
                         aliveCount += 1
                     end
+                end
+                if match.hasBotOpponent and t == 2 and match.botTarget ~= nil and not match.botTarget.dead then
+                    aliveCount += 1
                 end
                 if aliveCount > bestAlive then
                     bestAlive = aliveCount

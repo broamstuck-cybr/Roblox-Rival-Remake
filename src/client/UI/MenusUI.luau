@@ -108,6 +108,27 @@ local function renderPlayTab(scroll: ScrollingFrame): ()
         end
     end
 
+    addSectionHeader(scroll, "QUICK SOLO PLAY (INSTANT START)", order, C.healthGreen)
+    order += 1
+    local soloBar = addCardRow(scroll, order, 54)
+    order += 1
+    local soloGrid = Instance.new("UIGridLayout")
+    soloGrid.CellSize = UDim2.new(0.49, -3, 1, 0)
+    soloGrid.CellPadding = UDim2.fromOffset(6, 0)
+    soloGrid.Parent = soloBar
+
+    local botDuelBtn = HUDTheme.MakeButton(soloBar, "QuickBotDuel", "1v1 BOT DUEL (FIRST TO 5)", C.healthGreen, 14)
+    botDuelBtn.Activated:Connect(function()
+        Remotes.Get("QueueJoin"):FireServer("1v1")
+        MenusUI.Close()
+    end)
+
+    local rangeBtn = HUDTheme.MakeButton(soloBar, "QuickRange", "SHOOTING RANGE (FREE TRIAL)", C.allyCyan, 14)
+    rangeBtn.Activated:Connect(function()
+        Remotes.Get("QueueJoin"):FireServer("shooting_range")
+        MenusUI.Close()
+    end)
+
     addGroup("STANDARD DUELS (150 HP • FIRST TO 5)", C.allyCyan, {
         "1v1", "2v2", "3v3", "4v4", "5v5", "beginner_2v2", "1v1v1", "2v2v2", "3v3v3", "play_solo", "shooting_range",
     })
@@ -665,6 +686,18 @@ function MenusUI.Mount(parentGui: ScreenGui): ()
     root.Parent = parentGui
     modalRoot = root
 
+    -- WHY: Modal=true TextButton instructs Roblox's CameraModule to release LockFirstPerson cursor cleanly while open
+    local modalUnlock = Instance.new("TextButton")
+    modalUnlock.Name = "CursorUnlockModal"
+    modalUnlock.Size = UDim2.fromOffset(1, 1)
+    modalUnlock.BackgroundTransparency = 1
+    modalUnlock.Text = ""
+    modalUnlock.Modal = true
+    modalUnlock.AutoButtonColor = false
+    modalUnlock.Active = true
+    modalUnlock.ZIndex = 1
+    modalUnlock.Parent = root
+
     local sizeC = Instance.new("UISizeConstraint")
     sizeC.MinSize = Vector2.new(540, 380)
     sizeC.MaxSize = Vector2.new(1080, 740)
@@ -742,6 +775,17 @@ function MenusUI.Mount(parentGui: ScreenGui): ()
     HUDTheme.AddPadding(pRoot, 14)
     pRoot.Parent = parentGui
     phaseOverlayRoot = pRoot
+
+    local phaseModalUnlock = Instance.new("TextButton")
+    phaseModalUnlock.Name = "PhaseCursorUnlockModal"
+    phaseModalUnlock.Size = UDim2.fromOffset(1, 1)
+    phaseModalUnlock.BackgroundTransparency = 1
+    phaseModalUnlock.Text = ""
+    phaseModalUnlock.Modal = true
+    phaseModalUnlock.AutoButtonColor = false
+    phaseModalUnlock.Active = true
+    phaseModalUnlock.ZIndex = 1
+    phaseModalUnlock.Parent = pRoot
 
     phaseTitleLabel = HUDTheme.MakeLabel(pRoot, "Title", "MAP VOTE", F.numeric, 22, C.keysGold)
     if phaseTitleLabel ~= nil then
@@ -912,6 +956,13 @@ function MenusUI.RefreshPhaseOverlay(): ()
     elseif phase == "LoadoutPick" then
         phaseTitleLabel.Text = loc("HUD_LOADOUT_PICK")
         phaseSubLabel.Text = `Swaps Used: {ClientState.Match.swapsUsed} / {ClientState.Match.maxSwaps}`
+        local readyRow = addCardRow(phaseScroll, order, 46)
+        order += 1
+        local readyBtn = HUDTheme.MakeButton(readyRow, "ReadyStartRound", "READY — START ROUND NOW", C.healthGreen, 15)
+        readyBtn.Size = UDim2.fromScale(1, 1)
+        readyBtn.Activated:Connect(function()
+            Remotes.Get("LoadoutSubmit"):FireServer(0, "READY")
+        end)
         local function renderPickSlot(slotIdx: number, slotName: WeaponConfig.WeaponSlot, heading: string): ()
             addSectionHeader(phaseScroll, heading, order, C.allyCyan)
             order += 1

@@ -202,6 +202,7 @@ local function executeJump(char: Model, hum: Humanoid, root: BasePart, isAirJump
     local newHoriz = horizVel
 
     -- Slide-Jump boost
+    local wasSliding = isSliding
     if isSliding then
         isSliding = false
         local boostedSpeed = math.min(math.max(horizSpeed, 26) * PHYSICS.slideJumpHorizontalBoost, 48 * math.max(1, speedMult))
@@ -215,7 +216,7 @@ local function executeJump(char: Model, hum: Humanoid, root: BasePart, isAirJump
     if hasGround and slopeDeg >= PHYSICS.rampSuperJumpMinSlopeDeg and newHoriz.Magnitude >= 12 then
         local flatNormal = Vector3.new(groundNormal.X, 0, groundNormal.Z)
         local climbingRamp = flatNormal.Magnitude > 0.05 and newHoriz.Unit:Dot(flatNormal.Unit) < 0.25
-        if climbingRamp or isSliding then
+        if climbingRamp or wasSliding then
             launchY *= PHYSICS.rampSuperJumpVerticalMult
             newHoriz *= 1.12
             Remotes.Get("MovementAction"):FireServer("RampSuperJump", true)
@@ -338,6 +339,9 @@ function MovementController.Init(): ()
     end)
 
     KeybindController.OnAction("Crouch", function(pressed: boolean)
+        if pressed and ClientState.IsMenuOpen then
+            return
+        end
         local _, hum, root = getCharParts()
         if hum == nil or root == nil then
             return
@@ -406,14 +410,14 @@ function MovementController.Init(): ()
 
         local grounded = hum.FloorMaterial ~= Enum.Material.Air
         if grounded then
-            if not wasGrounded and prevVelocity.Y < -18 then
-                if jumpLandCallback ~= nil then
+            if not wasGrounded and (prevVelocity.Y < -10 or isFastFalling) then
+                if jumpLandCallback ~= nil and prevVelocity.Y < -18 then
                     jumpLandCallback(math.abs(prevVelocity.Y))
                 end
-                -- Fast Slide landing chain when holding Crouch
-                if KeybindController.IsActionDown("Crouch") and hum.MoveDirection.Magnitude > 0.1 and now >= slideCooldownUntil then
+                -- Fast Slide landing chain when holding Crouch (instant slide out of Mid-Air Fast-Fall)
+                if KeybindController.IsActionDown("Crouch") and now >= slideCooldownUntil then
                     local speedMult, immobilized = getSpeedMultipliers()
-                    if not immobilized then
+                    if not immobilized and (hum.MoveDirection.Magnitude > 0.08 or isFastFalling) then
                         startSlide(root, hum, speedMult)
                     end
                 end
@@ -548,7 +552,10 @@ function MovementController.Init(): ()
                 local nextY = curVel.Y
                 if crouchHeld or isFastFalling then
                     isFastFalling = true
-                    nextY = math.max(curVel.Y - 88 * dt, math.min(-72, PHYSICS.fastFallDownwardVelocityStuds))
+                    if nextY > -18 then
+                        nextY = -18
+                    end
+                    nextY = math.max(nextY - 140 * dt, math.min(-72, PHYSICS.fastFallDownwardVelocityStuds))
                 end
                 if now > externalBoostUntil then
                     root.AssemblyLinearVelocity = Vector3.new(horiz.X, nextY, horiz.Z)

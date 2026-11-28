@@ -196,6 +196,18 @@ function CombatMath.CanWeaponBypass(spec: WeaponConfig.WeaponSpec, defense: Defe
     return false
 end
 
+function CombatMath.ParseBurstSpec(fireMode: string): (number, number)
+    local countStr, intervalStr = string.match(fireMode, "^Burst(%d+)_([%d%.]+)s$")
+    if countStr ~= nil and intervalStr ~= nil then
+        local count = tonumber(countStr)
+        local interval = tonumber(intervalStr)
+        if count ~= nil and interval ~= nil and count > 1 and interval > 0 then
+            return math.floor(count), interval
+        end
+    end
+    return 1, 0
+end
+
 function CombatMath.IsBackstabAngle(
     attackerLook: Vector3,
     victimLook: Vector3,

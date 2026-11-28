@@ -104,6 +104,7 @@ local dirtyPlayers: { [Player]: boolean? } = {}
 local loadSucceededByPlayer: { [Player]: boolean? } = {}
 local sessionJobId = if game.JobId ~= "" then game.JobId else "studio_local"
 local store: DataStore? = nil
+local studioMemoryOnly = false
 
 local function getUtcDateKey(): string
     return os.date("!%Y-%m-%d") :: string
@@ -343,17 +344,15 @@ local function reconcileProfile(raw: unknown): PlayerProfile
 end
 
 local function getStore(): DataStore?
+    if studioMemoryOnly then
+        return nil
+    end
     if store ~= nil then
         return store
     end
-    if RunService:IsStudio() then
-        local ok, ds = pcall(function()
-            return DataStoreService:GetDataStore(DATASTORE_NAME)
-        end)
-        if ok then
-            store = ds
-            return ds
-        end
+    if RunService:IsStudio() and game.GameId == 0 then
+        -- WHY: Unpublished local .rbxlx in Studio has no DataStore API access; avoid 7s retry stall
+        studioMemoryOnly = true
         return nil
     end
     local ok, ds = pcall(function()
@@ -362,6 +361,9 @@ local function getStore(): DataStore?
     if ok then
         store = ds
         return ds
+    end
+    if RunService:IsStudio() then
+        studioMemoryOnly = true
     end
     return nil
 end
@@ -394,6 +396,12 @@ local function loadPlayerAsync(player: Player): (PlayerProfile, boolean)
             readOk = true
             break
         end
+        if RunService:IsStudio() then
+            -- WHY: Studio with API Services disabled fails on first call; fall back immediately to memory profile
+            studioMemoryOnly = true
+            store = nil
+            return DataService.CreateDefaultProfile(), true
+        end
         task.wait(delaySec)
         delaySec = math.min(delaySec * 2, 8)
     end
@@ -404,6 +412,10 @@ end
 local function savePlayerAsync(player: Player, releaseLock: boolean): boolean
     local prof = profiles[player]
     if prof == nil then
+        return true
+    end
+    if studioMemoryOnly then
+        dirtyPlayers[player] = nil
         return true
     end
     if loadSucceededByPlayer[player] == false then
@@ -426,6 +438,12 @@ local function savePlayerAsync(player: Player, releaseLock: boolean): boolean
         end)
     end)
     if ok then
+        dirtyPlayers[player] = nil
+        return true
+    end
+    if RunService:IsStudio() then
+        studioMemoryOnly = true
+        store = nil
         dirtyPlayers[player] = nil
         return true
     end

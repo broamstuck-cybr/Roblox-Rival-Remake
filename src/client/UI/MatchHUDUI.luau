@@ -366,15 +366,15 @@ function MatchHUDUI.Mount(parentGui: ScreenGui): ()
     dockGrid.Parent = dock
 
     local dockItems = {
-        { id = "Play", key = "MENU_PLAY", color = C.healthGreen },
-        { id = "Weapons", key = "MENU_WEAPONS", color = C.cardSlate },
-        { id = "Shop", key = "MENU_SHOP", color = C.cardSlate },
-        { id = "Tasks", key = "MENU_TASKS", color = C.cardSlate },
-        { id = "Ranked", key = "MENU_RANKED", color = C.rankedPurple },
-        { id = "Settings", key = "MENU_SETTINGS", color = C.cardSlate },
+        { id = "Play", key = "MENU_PLAY", suffix = " [M]", color = C.healthGreen },
+        { id = "Weapons", key = "MENU_WEAPONS", suffix = "", color = C.cardSlate },
+        { id = "Shop", key = "MENU_SHOP", suffix = "", color = C.cardSlate },
+        { id = "Tasks", key = "MENU_TASKS", suffix = "", color = C.cardSlate },
+        { id = "Ranked", key = "MENU_RANKED", suffix = "", color = C.rankedPurple },
+        { id = "Settings", key = "MENU_SETTINGS", suffix = "", color = C.cardSlate },
     }
     for _, item in dockItems do
-        local btn = HUDTheme.MakeButton(dock, `Btn_{item.id}`, loc(item.key), item.color, 13)
+        local btn = HUDTheme.MakeButton(dock, `Btn_{item.id}`, `{loc(item.key)}{item.suffix}`, item.color, 13)
         btn.Activated:Connect(function()
             if menuOpenCallback ~= nil then
                 menuOpenCallback(item.id)
@@ -711,7 +711,10 @@ function MatchHUDUI.Update(dt: number): ()
             timerLabel.Text = `{mStr}:{sStr}`
         end
         if roundInfoLabel ~= nil then
-            if ClientState.Match.isSuddenDeath then
+            if ClientState.Match.phase == "RoundCountdown" then
+                roundInfoLabel.Text = `ROUND {ClientState.Match.roundNumber} • GET READY`
+                roundInfoLabel.TextColor3 = C.keysGold
+            elseif ClientState.Match.isSuddenDeath then
                 roundInfoLabel.Text = loc("HUD_SUDDEN_DEATH")
                 roundInfoLabel.TextColor3 = C.healthLowRed
             elseif ClientState.Match.isMatchPoint then
@@ -820,6 +823,21 @@ function MatchHUDUI.Update(dt: number): ()
                     local kills = ClientState.Match.kills[tostring(plr.UserId)] or 0
                     local teamTag = if team > 0 then `T{team}` else "LOBBY"
                     local lbl = HUDTheme.MakeLabel(row, "Info", `{plr.DisplayName}   |   {teamTag}   |   {kills} KILLS`, F.uiBold, 13, C.textPrimary)
+                    lbl.Size = UDim2.fromScale(1, 1)
+                    lbl.TextXAlignment = Enum.TextXAlignment.Left
+                end
+                if ClientState.Match.teams["-1"] ~= nil then
+                    local row = Instance.new("Frame")
+                    row.Size = UDim2.new(1, 0, 0, 28)
+                    row.BackgroundColor3 = C.cardSlate
+                    row.BorderSizePixel = 0
+                    HUDTheme.AddCorner(row, UDim.new(0, 4))
+                    HUDTheme.AddPadding(row, 6)
+                    row.Parent = scoreboardRowsContainer
+
+                    local botKills = ClientState.Match.kills["-1"] or 0
+                    local botName = if ClientState.Match.botName ~= "" then ClientState.Match.botName else "RIVALS Bot"
+                    local lbl = HUDTheme.MakeLabel(row, "Info", `{botName}   |   T{ClientState.Match.teams["-1"]}   |   {botKills} KILLS`, F.uiBold, 13, C.healthLowRed)
                     lbl.Size = UDim2.fromScale(1, 1)
                     lbl.TextXAlignment = Enum.TextXAlignment.Left
                 end

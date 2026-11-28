@@ -35,8 +35,10 @@ local initialized = false
 local vfxFolder: Folder? = nil
 
 local activeProjectiles: { [number]: ClientProjectile } = {}
+local activeZoneVisuals: { BasePart } = {}
 local decalRing: { BasePart } = {}
 local MAX_DECALS = 40
+local lastSyncedPhase = "Lobby"
 
 local flashOverlay: Frame? = nil
 local frostOverlay: Frame? = nil
@@ -190,6 +192,51 @@ function VFXController.MountScreenOverlays(parentGui: ScreenGui): ()
     frostOverlay, frostEdges = createEdgeVignette(parentGui, "CryoFrostVignette", Color3.fromRGB(125, 211, 252), 35)
     burnOverlay, burnEdges = createEdgeVignette(parentGui, "BurnVignette", Color3.fromRGB(249, 115, 22), 34)
     lowHpOverlay, lowHpEdges = createEdgeVignette(parentGui, "DamageVignette", HUDTheme.Tokens.color.healthLowRed, 33)
+end
+
+function VFXController.ClearRoundEffects(): ()
+    for id, proj in activeProjectiles do
+        if proj.part.Parent ~= nil then
+            proj.part:Destroy()
+        end
+        activeProjectiles[id] = nil
+    end
+    for _, z in activeZoneVisuals do
+        if z.Parent ~= nil then
+            z:Destroy()
+        end
+    end
+    table.clear(activeZoneVisuals)
+    for _, dec in decalRing do
+        if dec.Parent ~= nil then
+            dec:Destroy()
+        end
+    end
+    table.clear(decalRing)
+    table.clear(ClientState.ActiveStatusEffects)
+    blindUntil = 0
+    dmgFlashUntil = 0
+end
+
+function VFXController.SpawnMuzzleFlash(pos: Vector3, color: Color3): ()
+    local flash = makePart(Vector3.new(0.42, 0.42, 0.42), CFrame.new(pos), color:Lerp(Color3.new(1, 0.96, 0.8), 0.55), Enum.Material.Neon, 0.08)
+    flash.Shape = Enum.PartType.Ball
+    local light = Instance.new("PointLight")
+    light.Color = color:Lerp(Color3.fromRGB(255, 220, 150), 0.6)
+    light.Brightness = 2.4
+    light.Range = 9
+    light.Shadows = false
+    light.Parent = flash
+
+    TweenService:Create(flash, TweenInfo.new(0.055, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+        Size = Vector3.new(0.05, 0.05, 0.05),
+        Transparency = 1,
+    }):Play()
+    task.delay(0.065, function()
+        if flash.Parent ~= nil then
+            flash:Destroy()
+        end
+    end)
 end
 
 function VFXController.SpawnTracer(origin: Vector3, target: Vector3, color: Color3, width: number?): ()
@@ -351,6 +398,7 @@ local function spawnZoneVisual(center: Vector3, radius: number, color: Color3, d
     if not isDome then
         part.CFrame = CFrame.new(center) * CFrame.Angles(0, 0, math.rad(90))
     end
+    table.insert(activeZoneVisuals, part)
     task.delay(duration, function()
         if part.Parent ~= nil then
             part:Destroy()
@@ -369,6 +417,16 @@ function VFXController.Init(): ()
     end)
     MovementController.OnSlideFx(function(pos: Vector3, dir: Vector3)
         VFXController.SpawnSlideSparks(pos, dir)
+    end)
+
+    ClientState.Subscribe("Match", function()
+        local phase = ClientState.Match.phase
+        if phase ~= lastSyncedPhase then
+            lastSyncedPhase = phase
+            if phase == "RoundCountdown" or phase == "Lobby" then
+                VFXController.ClearRoundEffects()
+            end
+        end
     end)
 
     Remotes.Get("WeaponFx").OnClientEvent:Connect(function(
@@ -392,14 +450,24 @@ function VFXController.Init(): ()
             then Color3.fromRGB(spec.accentColor.r, spec.accentColor.g, spec.accentColor.b)
             else Color3.fromRGB(255, 220, 120)
         local startPos = rawOrigin
-        if rawShooterId == localPlayer.UserId then
+        local isLocal = rawShooterId == localPlayer.UserId
+        local skipLocalFlash = false
+        if isLocal then
             local muzzlePos = ViewmodelController.GetMuzzleWorldPosition()
             if muzzlePos ~= nil then
                 startPos = muzzlePos
             end
+            if spec ~= nil and ClientState.IsAds and ClientState.IsCircularSniperScope(spec) then
+                skipLocalFlash = true
+            end
             if spec ~= nil and spec.slot ~= "Melee" and spec.slot ~= "Utility" and spec.id ~= "bow" and spec.id ~= "crossbow" then
                 VFXController.SpawnShellCasing(ViewmodelController.GetEjectPortWorldCFrame())
             end
+        else
+            AudioFX.PlayLocal("WeaponFire", 0.32, AudioFX.GetWeaponFirePitch(rawWeaponId))
+        end
+        if not skipLocalFlash and (spec == nil or (spec.slot ~= "Melee" and spec.slot ~= "Utility")) then
+            VFXController.SpawnMuzzleFlash(startPos, accent)
         end
         VFXController.SpawnTracer(startPos, rawHitPos, accent, if rawWeaponId == "energy_rifle" or rawWeaponId == "sniper" then 0.12 else 0.07)
         if rawHitSomething == true and typeof(rawNormal) == "Vector3" then

@@ -3,6 +3,7 @@ local CollectionService = game:GetService("CollectionService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
+local StarterGui = game:GetService("StarterGui")
 local UserInputService = game:GetService("UserInputService")
 
 local Shared = ReplicatedStorage:WaitForChild("Shared")
@@ -75,17 +76,43 @@ function HUDController.Init(): ()
         return
     end
 
+    -- Disable default Roblox Backpack & Health CoreGui so custom RIVALS 4-slot hotbar & HP bar never collide
+    task.spawn(function()
+        for _ = 1, 10 do
+            local okBp = pcall(function()
+                StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Backpack, false)
+            end)
+            local okHp = pcall(function()
+                StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Health, false)
+            end)
+            if okBp and okHp then
+                break
+            end
+            task.wait(0.25)
+        end
+    end)
+
+    -- Full-viewport ScreenGui (IgnoreGuiInset = true) for exact screen-center Reticle, Sniper Scope & Vignettes
+    local overlayGui = Instance.new("ScreenGui")
+    overlayGui.Name = "RivalsOverlayFX"
+    overlayGui.IgnoreGuiInset = true
+    overlayGui.ResetOnSpawn = false
+    overlayGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    overlayGui.DisplayOrder = 4
+    overlayGui.Parent = playerGui
+
+    -- Topbar-safe ScreenGui (IgnoreGuiInset = false) so top HUD strips never overlap Roblox's 58px Topbar
     local gui = Instance.new("ScreenGui")
     gui.Name = "RivalsMainHUD"
-    gui.IgnoreGuiInset = true
+    gui.IgnoreGuiInset = false
     gui.ResetOnSpawn = false
     gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-    gui.DisplayOrder = 5
+    gui.DisplayOrder = 6
     gui.Parent = playerGui
 
-    SniperScopeUI.Mount(gui)
-    CrosshairHitmarkerUI.Mount(gui)
-    VFXController.MountScreenOverlays(gui)
+    SniperScopeUI.Mount(overlayGui)
+    CrosshairHitmarkerUI.Mount(overlayGui)
+    VFXController.MountScreenOverlays(overlayGui)
     MatchHUDUI.Mount(gui)
     MenusUI.Mount(gui)
 
@@ -134,7 +161,7 @@ function HUDController.Init(): ()
         if gameProcessed then
             return
         end
-        if input.KeyCode == Enum.KeyCode.M then
+        if input.KeyCode == Enum.KeyCode.M or input.KeyCode == Enum.KeyCode.LeftAlt then
             MenusUI.Toggle("Play")
         elseif input.KeyCode == Enum.KeyCode.Escape and ClientState.IsMenuOpen then
             MenusUI.Close()
@@ -156,7 +183,7 @@ function HUDController.Init(): ()
     Remotes.Get("MatchState").OnClientEvent:Connect(function(raw: unknown)
         ClientState.ApplyMatchState(raw)
         MenusUI.RefreshPhaseOverlay()
-        if ClientState.Match.phase == "Combat" and ClientState.IsMenuOpen then
+        if (ClientState.Match.phase == "Combat" or ClientState.Match.phase == "RoundCountdown") and ClientState.IsMenuOpen then
             MenusUI.Close()
         end
     end)
@@ -251,13 +278,28 @@ function HUDController.Init(): ()
             return
         end
         local d = raw :: { title: unknown, subtitle: unknown, accentHex: unknown, durationSec: unknown }
+        local title = if typeof(d.title) == "string" then d.title else ""
         MatchHUDUI.ShowBanner(
-            if typeof(d.title) == "string" then d.title else "",
+            title,
             if typeof(d.subtitle) == "string" then d.subtitle else "",
             if typeof(d.accentHex) == "string" then d.accentHex else nil,
             if typeof(d.durationSec) == "number" then d.durationSec else 3
         )
+        if title == "FIGHT!" then
+            AudioFX.PlayLocal("RoundStart", 0.9)
+        elseif title == "MATCH POINT" then
+            AudioFX.PlayLocal("MatchPoint", 0.9)
+        elseif title == "SUDDEN DEATH" then
+            AudioFX.PlayLocal("SuddenDeath", 0.95)
+        elseif title == "VICTORY" then
+            AudioFX.PlayLocal("Victory", 0.95)
+        elseif title == "DEFEAT" then
+            AudioFX.PlayLocal("Defeat", 0.85)
+        end
     end)
+
+    -- Request authoritative Profile + Loadout snapshot after all client remote listeners are connected
+    Remotes.Get("RangeAction"):FireServer("RequestSync")
 
     Remotes.Get("StreakAnnouncement").OnClientEvent:Connect(function(rawMsg: unknown, rawHex: unknown)
         if typeof(rawMsg) == "string" then

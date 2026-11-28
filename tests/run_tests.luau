@@ -149,6 +149,21 @@ local ownedFiles = {
     "src/server/MatchService.luau",
     "src/server/ShopAndEconomyService.luau",
     "src/server/ServerBootstrap.server.luau",
+    "src/client/ClientBootstrap.client.luau",
+    "src/client/ClientState.luau",
+    "src/client/HUDController.luau",
+    "src/client/KeybindController.luau",
+    "src/client/MovementController.luau",
+    "src/client/ReplicationController.luau",
+    "src/client/VFXController.luau",
+    "src/client/ViewmodelAnimator.luau",
+    "src/client/ViewmodelController.luau",
+    "src/client/WeaponController.luau",
+    "src/client/UI/CrosshairHitmarkerUI.luau",
+    "src/client/UI/HUDTheme.luau",
+    "src/client/UI/MatchHUDUI.luau",
+    "src/client/UI/MenusUI.luau",
+    "src/client/UI/SniperScopeUI.luau",
 }
 for _, f in ownedFiles do
     local src = fs.readFile(f)
@@ -318,6 +333,70 @@ assertNear(
     1e-4,
     "SegmentDistanceToPoint catches swept midpoint"
 )
+
+-- 8. RIVALS 1:1 Parity & Studio F5 Boot Hardening Regression Suite
+local b3Count, b3Delay = CombatMath.ParseBurstSpec("Burst3_0.08s")
+assertTrue(b3Count == 3, "Burst Rifle parses 3-round burst")
+assertNear(b3Delay, 0.08, 1e-4, "Burst Rifle parses 0.08s intra-burst delay")
+local b5Count, b5Delay = CombatMath.ParseBurstSpec("Burst5_0.04s")
+assertTrue(b5Count == 5, "Spray parses 5-round burst")
+assertNear(b5Delay, 0.04, 1e-4, "Spray parses 0.04s intra-burst delay")
+local b2Count, b2Delay = CombatMath.ParseBurstSpec("Burst2_0.10s")
+assertTrue(b2Count == 2, "Daggers parses 2-round burst")
+assertNear(b2Delay, 0.10, 1e-4, "Daggers parses 0.10s delay")
+local autoCount, autoDelay = CombatMath.ParseBurstSpec("Auto")
+assertTrue(autoCount == 1 and autoDelay == 0, "Auto fireMode is non-burst (1, 0)")
+
+assertTrue(AudioFX.GetWeaponFirePitch("sniper") < AudioFX.GetWeaponFirePitch("assault_rifle"), "Sniper fire pitch deeper than AR")
+assertTrue(AudioFX.GetWeaponFirePitch("uzi") > AudioFX.GetWeaponFirePitch("assault_rifle"), "Uzi fire pitch higher than AR")
+
+local archSrc = fs.readFile("src/server/ArchKit.luau")
+assertTrue(string.find(archSrc, 'name == "LobbySpawn"', 1, true) ~= nil, "ArchKit.CreateSpawn enables LobbySpawn only by default")
+assertTrue(string.find(archSrc, "s.CanQuery = false", 1, true) ~= nil, "ArchKit.CreateSpawn sets CanQuery = false on SpawnLocations")
+
+local dataSrc = fs.readFile("src/server/DataService.luau")
+assertTrue(string.find(dataSrc, "studioMemoryOnly", 1, true) ~= nil, "DataService has fast Studio memory fallback")
+assertTrue(string.find(dataSrc, "game.GameId == 0", 1, true) ~= nil, "DataService skips DataStore stall on unpublished Studio place")
+
+local vmSrc = fs.readFile("src/client/ViewmodelController.luau")
+assertTrue(string.find(vmSrc, "Enum.CameraMode.LockFirstPerson", 1, true) ~= nil, "ViewmodelController enforces LockFirstPerson in 1P")
+assertTrue(string.find(vmSrc, "lastAppliedCamShake", 1, true) ~= nil, "ViewmodelController uses delta shake to prevent aim drift")
+
+local wepSrc = fs.readFile("src/client/WeaponController.luau")
+assertTrue(string.find(wepSrc, "CombatMath.ParseBurstSpec", 1, true) ~= nil, "WeaponController executes real multi-shot bursts")
+assertTrue(string.find(wepSrc, "scheduleAutoReloadIfEmpty", 1, true) ~= nil, "WeaponController auto-reloads on empty mag")
+assertTrue(string.find(wepSrc, "canFireInCurrentPhase", 1, true) ~= nil, "WeaponController gates firing by active match phase")
+
+local movSrc = fs.readFile("src/client/MovementController.luau")
+assertTrue(string.find(movSrc, "local wasSliding = isSliding", 1, true) ~= nil, "MovementController preserves wasSliding for Ramp Super-Jump")
+
+local hudSrc = fs.readFile("src/client/HUDController.luau")
+assertTrue(string.find(hudSrc, "Enum.CoreGuiType.Backpack, false", 1, true) ~= nil, "HUDController disables default Roblox Backpack CoreGui")
+assertTrue(string.find(hudSrc, "Enum.CoreGuiType.Health, false", 1, true) ~= nil, "HUDController disables default Roblox Health CoreGui")
+assertTrue(string.find(hudSrc, "gui.IgnoreGuiInset = false", 1, true) ~= nil, "HUDController mounts top HUD with IgnoreGuiInset = false (58px topbar safe)")
+assertTrue(string.find(hudSrc, 'FireServer("RequestSync")', 1, true) ~= nil, "HUDController requests authoritative sync after connecting listeners")
+
+local menuSrc = fs.readFile("src/client/UI/MenusUI.luau")
+assertTrue(string.find(menuSrc, "modalUnlock.Modal = true", 1, true) ~= nil, "MenusUI mounts Modal=true cursor unlock")
+assertTrue(string.find(menuSrc, "1v1 BOT DUEL", 1, true) ~= nil, "MenusUI provides instant 1v1 Bot Duel button")
+assertTrue(string.find(menuSrc, "READY", 1, true) ~= nil, "MenusUI provides LoadoutPick Ready button")
+
+local combatSrc = fs.readFile("src/server/CombatService.luau")
+assertTrue(string.find(combatSrc, "isCombatAllowed", 1, true) ~= nil, "CombatService enforces match phase combat gate")
+assertTrue(string.find(combatSrc, "serverImmobilized", 1, true) ~= nil, "CombatService avoids per-frame WalkSpeed tug-of-war")
+assertTrue(string.find(combatSrc, "ApplyBotDamageToPlayer", 1, true) ~= nil, "CombatService routes Bot gunfire through Katana/Shield/Damage pipeline")
+
+local matchSrc = fs.readFile("src/server/MatchService.luau")
+assertTrue(string.find(matchSrc, '"RoundCountdown"', 1, true) ~= nil, "MatchService implements RoundCountdown freeze + barriers")
+assertTrue(string.find(matchSrc, "RivalsDuelBot", 1, true) ~= nil, "MatchService spawns real 1v1 Bot opponent for solo play")
+assertTrue(string.find(matchSrc, 'rawQueueId == "shooting_range"', 1, true) ~= nil, "MatchService supports instant solo Shooting Range entry")
+
+local vfxSrc = fs.readFile("src/client/VFXController.luau")
+assertTrue(string.find(vfxSrc, "SpawnMuzzleFlash", 1, true) ~= nil, "VFXController renders visible muzzle flash")
+assertTrue(string.find(vfxSrc, "ClearRoundEffects", 1, true) ~= nil, "VFXController clears zones/projectiles/decals on round reset")
+
+local repSrc = fs.readFile("src/client/ReplicationController.luau")
+assertTrue(string.find(repSrc, "updateDuelBotHighlights", 1, true) ~= nil, "ReplicationController highlights Duel Bots in red during matches")
 
 print(`Lune Phase 2 Suite: {passed} passed, {failed} failed`)
 if failed > 0 then

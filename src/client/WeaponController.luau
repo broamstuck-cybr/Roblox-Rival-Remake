@@ -1,4 +1,5 @@
 --!strict
+local CollectionService = game:GetService("CollectionService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -38,6 +39,7 @@ local quickMeleeDownAt = 0
 local isQuickMeleeHeld = false
 local warpstoneInFlightUntil = 0
 local satchelActiveCount = 0
+local burstToken = 0
 
 local bloomDeg = 0
 local lastAutoShootAt = 0
@@ -71,24 +73,60 @@ local function isAdsWeapon(spec: WeaponConfig.WeaponSpec): boolean
     return ADS_CAPABLE_ABILITIES[spec.ability] == true
 end
 
+local function canFireInCurrentPhase(): boolean
+    if ClientState.IsMenuOpen or ClientState.Spectate.active then
+        return false
+    end
+    if ClientState.Match.active and ClientState.Match.phase ~= "Combat" then
+        return false
+    end
+    return true
+end
+
+local function buildClientIgnoreList(char: Model): { Instance }
+    local ignore: { Instance } = { char }
+    if previewAnchor ~= nil then
+        table.insert(ignore, previewAnchor)
+    end
+    local vmF = Workspace:FindFirstChild("ClientViewmodels")
+    if vmF ~= nil then
+        table.insert(ignore, vmF)
+    end
+    local vfxF = Workspace:FindFirstChild("ClientVFX")
+    if vfxF ~= nil then
+        table.insert(ignore, vfxF)
+    end
+    return ignore
+end
+
 local function getAimRay(): (Vector3, Vector3)
     local cam = Workspace.CurrentCamera
     if cam == nil then
         return Vector3.zero, Vector3.zAxis
     end
-    local origin = cam.CFrame.Position
-    local dir = cam.CFrame.LookVector
+    local camPos = cam.CFrame.Position
+    local camDir = cam.CFrame.LookVector
 
-    -- Anti-wall-clip muzzle cheatback check (reusing module RaycastParams)
-    local char = localPlayer.Character
-    if char ~= nil then
-        aimParams.FilterDescendantsInstances = if previewAnchor ~= nil then { char, previewAnchor } else { char }
-        local hit = Workspace:Raycast(origin, dir * 2.2, aimParams)
-        if hit ~= nil then
-            origin = hit.Position - dir * 0.15
-        end
+    -- First-Person: fire straight from exact Camera.CFrame center crosshair (1:1 RIVALS parity)
+    if not ClientState.IsThirdPerson then
+        return camPos, camDir
     end
-    return origin, dir
+
+    -- Third-Person: converge camera crosshair ray onto target point from character eye origin
+    local char = localPlayer.Character
+    if char == nil then
+        return camPos, camDir
+    end
+    local root = char:FindFirstChild("HumanoidRootPart")
+    local eyeOrigin = if root ~= nil and root:IsA("BasePart")
+        then root.Position + Vector3.new(0, 1.5, 0)
+        else camPos
+    aimParams.FilterDescendantsInstances = buildClientIgnoreList(char)
+    local hit = Workspace:Raycast(camPos, camDir * 500, aimParams)
+    local aimPoint = if hit ~= nil then hit.Position else (camPos + camDir * 500)
+    local delta = aimPoint - eyeOrigin
+    local dir = if delta.Magnitude > 0.25 then delta.Unit else camDir
+    return eyeOrigin, dir
 end
 
 local function ensureThrowPreview(): Beam
@@ -194,6 +232,12 @@ local function equipSlot(slot: number): ()
     if slot == ClientState.EquippedSlot then
         return
     end
+    local prevBox = ClientState.SlotAmmo[ClientState.EquippedSlot]
+    if prevBox ~= nil and prevBox.isReloading then
+        prevBox.isReloading = false
+        prevBox.reloadEndTime = 0
+    end
+    burstToken += 1
     ClientState.LastWeaponSlot = ClientState.EquippedSlot
     ClientState.EquippedSlot = slot
     ClientState.IsAds = false
@@ -213,44 +257,36 @@ local function equipSlot(slot: number): ()
     ClientState.Notify("Ammo")
 end
 
-local function performFireSlot(slot: number, chargeRatio: number, fromQuickKey: boolean): boolean
-    local now = os.clock()
-    local spec = ClientState.GetSlotSpec(slot)
-    local box = ClientState.SlotAmmo[slot]
-    if spec == nil or box == nil then
-        return false
+local function scheduleAutoReloadIfEmpty(slot: number, spec: WeaponConfig.WeaponSpec, box: ClientState.SlotAmmoState): ()
+    if spec.magSize <= 0 or spec.reloadTimeSec <= 0 or box.mag > 0 or box.reserve <= 0 or box.isReloading then
+        return
     end
-
-    if not fromQuickKey and now < equipReadyAt then
-        return false
-    end
-    if now < box.cooldownEndTime then
-        return false
-    end
-
-    -- Cancel reload on semi/shotgun if mag has rounds; otherwise block
-    if box.isReloading and now < box.reloadEndTime then
-        if box.mag > 0 then
-            box.isReloading = false
-        else
-            return false
-        end
-    end
-
-    local skipMagCheck = COOLDOWN_NO_MAG_LOCK[spec.id] == true and fromQuickKey
-    if spec.magSize > 0 and not skipMagCheck then
-        if box.mag <= 0 then
-            AudioFX.PlayLocal("DryFire")
-            if not fromQuickKey then
+    local delaySec = math.clamp(spec.fireIntervalSec * 0.35, 0.08, 0.22)
+    task.delay(delaySec, function()
+        if ClientState.EquippedSlot == slot then
+            local curBox = ClientState.SlotAmmo[slot]
+            if curBox ~= nil and curBox.weaponId == spec.id and curBox.mag <= 0 and curBox.reserve > 0 and not curBox.isReloading then
                 applyReloadStart(slot)
             end
+        end
+    end)
+end
+
+local function fireSingleRound(
+    slot: number,
+    spec: WeaponConfig.WeaponSpec,
+    box: ClientState.SlotAmmoState,
+    chargeRatio: number,
+    fromQuickKey: boolean,
+    skipMagCheck: boolean
+): boolean
+    local now = os.clock()
+    if spec.magSize > 0 and not skipMagCheck then
+        if box.mag <= 0 then
             return false
         end
         box.mag -= 1
     end
-
-    local fireInterval = math.max(0.03, spec.fireIntervalSec)
-    box.cooldownEndTime = now + fireInterval
 
     local origin, dir = getAimRay()
     -- 0-frame Quickscope: pressing M2 & M1 in the same window grants scoped accuracy even if M2 was tapped/released
@@ -281,7 +317,7 @@ local function performFireSlot(slot: number, chargeRatio: number, fromQuickKey: 
     else
         ViewmodelAnimator.OnFire(spec.id)
     end
-    AudioFX.PlayLocal("WeaponFire", if spec.slot == "Melee" then 0.6 else 0.9)
+    AudioFX.PlayLocal("WeaponFire", if spec.slot == "Melee" then 0.6 else 0.9, AudioFX.GetWeaponFirePitch(spec.id))
 
     bloomDeg = math.min(10, bloomDeg + math.max(0.35, spec.recoilKickDeg * 0.45))
 
@@ -298,6 +334,80 @@ local function performFireSlot(slot: number, chargeRatio: number, fromQuickKey: 
     end
 
     ClientState.Notify("Ammo")
+    return true
+end
+
+local function performFireSlot(slot: number, chargeRatio: number, fromQuickKey: boolean): boolean
+    if not canFireInCurrentPhase() then
+        return false
+    end
+    local now = os.clock()
+    local spec = ClientState.GetSlotSpec(slot)
+    local box = ClientState.SlotAmmo[slot]
+    if spec == nil or box == nil then
+        return false
+    end
+
+    if not fromQuickKey and now < equipReadyAt then
+        return false
+    end
+    if now < box.cooldownEndTime then
+        return false
+    end
+
+    -- Cancel reload on semi/shotgun if mag has rounds; otherwise block
+    if box.isReloading and now < box.reloadEndTime then
+        if box.mag > 0 then
+            box.isReloading = false
+        else
+            return false
+        end
+    end
+
+    local skipMagCheck = COOLDOWN_NO_MAG_LOCK[spec.id] == true and fromQuickKey
+    if spec.magSize > 0 and not skipMagCheck and box.mag <= 0 then
+        AudioFX.PlayLocal("DryFire")
+        if not fromQuickKey then
+            applyReloadStart(slot)
+        end
+        return false
+    end
+
+    local fireInterval = math.max(0.03, spec.fireIntervalSec)
+    box.cooldownEndTime = now + fireInterval
+
+    if not fireSingleRound(slot, spec, box, chargeRatio, fromQuickKey, skipMagCheck) then
+        return false
+    end
+
+    local burstCount, burstDelay = CombatMath.ParseBurstSpec(spec.fireMode)
+    if burstCount > 1 and not fromQuickKey then
+        burstToken += 1
+        local myToken = burstToken
+        task.spawn(function()
+            for _ = 2, burstCount do
+                task.wait(burstDelay)
+                if burstToken ~= myToken or ClientState.EquippedSlot ~= slot or not canFireInCurrentPhase() then
+                    return
+                end
+                local curBox = ClientState.SlotAmmo[slot]
+                if curBox == nil or curBox.weaponId ~= spec.id then
+                    return
+                end
+                if spec.magSize > 0 and curBox.mag <= 0 then
+                    break
+                end
+                fireSingleRound(slot, spec, curBox, chargeRatio, false, false)
+            end
+            local curBox = ClientState.SlotAmmo[slot]
+            if curBox ~= nil and curBox.weaponId == spec.id then
+                scheduleAutoReloadIfEmpty(slot, spec, curBox)
+            end
+        end)
+    elseif not fromQuickKey then
+        scheduleAutoReloadIfEmpty(slot, spec, box)
+    end
+
     return true
 end
 
@@ -361,7 +471,7 @@ local function findAutoShootTarget(origin: Vector3, dir: Vector3, maxRange: numb
     if char == nil then
         return false
     end
-    aimParams.FilterDescendantsInstances = if previewAnchor ~= nil then { char, previewAnchor } else { char }
+    aimParams.FilterDescendantsInstances = buildClientIgnoreList(char)
     local hit = Workspace:Raycast(origin, dir * maxRange, aimParams)
     if hit == nil then
         return false
@@ -369,6 +479,10 @@ local function findAutoShootTarget(origin: Vector3, dir: Vector3, maxRange: numb
     local model = hit.Instance:FindFirstAncestorOfClass("Model")
     if model == nil then
         return false
+    end
+    if CollectionService:HasTag(model, "RivalsDuelBot") then
+        local botTeam = model:GetAttribute("Team")
+        return typeof(botTeam) ~= "number" or botTeam ~= ClientState.Match.localTeam
     end
     local plr = Players:GetPlayerFromCharacter(model)
     if plr == nil or plr == localPlayer then
@@ -556,10 +670,21 @@ function WeaponController.Init(): ()
         local now = os.clock()
         local settings = ClientState.Profile.settings
 
-        -- Cursor lock state
-        if ClientState.IsMenuOpen or ClientState.Match.phase == "MapVote" or ClientState.Match.phase == "RankedBan" or ClientState.Match.phase == "LoadoutPick" then
+        -- Cursor lock state (release mouse & cancel stuck fire/ADS whenever menu or pre-round overlay opens)
+        local uiCursorUnlocked = ClientState.IsMenuOpen
+            or ClientState.Match.phase == "MapVote"
+            or ClientState.Match.phase == "RankedBan"
+            or ClientState.Match.phase == "LoadoutPick"
+        if uiCursorUnlocked then
             UserInputService.MouseBehavior = Enum.MouseBehavior.Default
             UserInputService.MouseIconEnabled = true
+            if isM1Down or isM2Down or ClientState.IsAds or fanHammerActive then
+                isM1Down = false
+                isM2Down = false
+                ClientState.IsAds = false
+                fanHammerActive = false
+                burstToken += 1
+            end
         else
             UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
             UserInputService.MouseIconEnabled = false
@@ -614,15 +739,19 @@ function WeaponController.Init(): ()
             ClientState.SpecialChargeProgress = 0
         end
 
-        if fanHammerActive and isM2Down and spec.id == "revolver" and now >= nextFanShotAt then
+        if fanHammerActive and isM2Down and spec.id == "revolver" and now >= nextFanShotAt and canFireInCurrentPhase() then
             if box ~= nil and box.mag > 0 and not box.isReloading then
                 box.mag -= 1
                 nextFanShotAt = now + 0.15
                 local origin, dir = getAimRay()
                 Remotes.Get("WeaponAltFire"):FireServer(origin, dir, slot, "revolver", "FanTheHammer", now)
                 ViewmodelController.AddRecoil(spec, false)
-                AudioFX.PlayLocal("WeaponFire", 0.9)
+                AudioFX.PlayLocal("WeaponFire", 0.9, AudioFX.GetWeaponFirePitch("revolver"))
                 ClientState.Notify("Ammo")
+                if box.mag <= 0 then
+                    fanHammerActive = false
+                    scheduleAutoReloadIfEmpty(slot, spec, box)
+                end
             else
                 fanHammerActive = false
             end

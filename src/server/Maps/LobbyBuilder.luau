@@ -205,7 +205,8 @@ function LobbyBuilder.Build(world: Folder): ArchKit.ExportedWorldData
     ArchKit.AddTrimBand(rankedPillarR, 0.16, C.RANKED_PURPLE, Enum.Material.Neon, L.micro)
     local rankedBeam = MapKit.MakePart(L.sub, "RankedHoloArch", Vector3.new(23, 3.2, 3.2), CFrame.new(ox, oy + 17.6, oz + 90), C.SLATE, Enum.Material.Metal)
     ArchKit.AddSurfaceText(rankedBeam, Enum.NormalId.Front, "RANKED COMPETITIVE", C.GOLD, C.RANKED_PURPLE, 0.1)
-    MapKit.MakePart(L.micro, "RankedHologramField", Vector3.new(17, 14, 0.35), CFrame.new(ox, oy + 8, oz + 90), C.RANKED_PURPLE, Enum.Material.ForceField, 0.35, false)
+    local rankedField = MapKit.MakePart(L.micro, "RankedHologramField", Vector3.new(17, 14, 0.35), CFrame.new(ox, oy + 8, oz + 90), C.RANKED_PURPLE, Enum.Material.ForceField, 0.35, false)
+    rankedField.CanQuery = false
 
     addDuelPad(L, pads, "pad_ranked_1v1", "ranked_1v1", "RANKED 1v1", Vector3.new(ox - 16, oy, oz + 98), 2, C.RANKED_PURPLE)
     addDuelPad(L, pads, "pad_ranked_2v2", "ranked_2v2", "RANKED 2v2", Vector3.new(ox, oy, oz + 98), 2, C.RANKED_PURPLE)
@@ -328,7 +329,7 @@ function LobbyBuilder.Build(world: Folder): ArchKit.ExportedWorldData
             rootPart = botRoot,
             kind = bc.kind,
             spawnCFrame = cf,
-            dpsLabel = if bc.kind == "InfiniteDps" then lbl else nil,
+            dpsLabel = lbl,
             totalDamage = 0,
             lastHitTime = 0,
         })

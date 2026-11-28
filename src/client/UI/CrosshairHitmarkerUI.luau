@@ -247,10 +247,11 @@ function CrosshairHitmarkerUI.Update(
             local alpha = hitmarkerTimer / hitmarkerDuration -- 1 -> 0
             hitmarkerHolder.Visible = true
 
-            local hmScale = math.clamp(settings.hitmarkerScale, 0.5, 2.5) * (if hitmarkerIsCrit or hitmarkerIsKill then 1.25 else 1.0)
+            local hmScale = math.clamp(settings.hitmarkerScale, 0.5, 2.5)
+                * (if hitmarkerIsKill then 1.32 elseif hitmarkerIsCrit then 1.22 else 1.0)
             local baseRot = settings.hitmarkerRotationDeg
             local spec = GameConfig.HUD_LAYOUT.hitmarkerProng
-            local pulseGap = spec.gapPx * hmScale + alpha * (if hitmarkerIsCrit or hitmarkerIsKill then 9 else 5)
+            local pulseGap = spec.gapPx * hmScale + alpha * (if hitmarkerIsKill then 11 elseif hitmarkerIsCrit then 9 else 5)
             local len = spec.lengthPx * hmScale
             local thick = math.max(2, spec.thicknessPx * hmScale)
             local dist = pulseGap + len * 0.5
@@ -259,8 +260,9 @@ function CrosshairHitmarkerUI.Update(
                 then settings.hitmarkerCritTransparency
                 else settings.hitmarkerTransparency
             local fadeTransp = math.clamp(baseTransp + (1 - alpha) * (1 - baseTransp), 0, 1)
-            local color = if hitmarkerIsCrit or hitmarkerIsKill
+            local color = if hitmarkerIsKill
                 then HUDTheme.Tokens.color.hitmarkerCritRed
+                elseif hitmarkerIsCrit then HUDTheme.Tokens.color.keysGold
                 else HUDTheme.Tokens.color.hitmarkerWhite
 
             -- Angles at baseRot + 0/90/180/270 so default 45 deg produces a clean X

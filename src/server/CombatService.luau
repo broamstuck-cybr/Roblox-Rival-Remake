@@ -19,12 +19,35 @@ export type ActiveMatchContext = {
     isRanked: boolean,
     isShieldSurge: boolean,
     isBeginner2v2: boolean,
+    isCombatAllowed: boolean,
     maxHealth: number,
     teamsByPlayer: { [Player]: number },
     bannedWeapons: { [string]: boolean },
     maxSwaps: number,
     onElimination: (killer: Player?, victim: Player, weaponId: string, isHeadshot: boolean, assistPlayer: Player?) -> (),
     onRangeTargetHit: ((player: Player, targetId: string) -> ())?,
+}
+
+export type DuelBotTarget = {
+    id: string,
+    name: string,
+    team: number,
+    model: Model,
+    humanoid: Humanoid,
+    rootPart: BasePart,
+    headPart: BasePart,
+    hpLabel: TextLabel?,
+    hp: number,
+    maxHp: number,
+    dead: boolean,
+    frozenUntil: number,
+    slowUntil: number,
+    burnUntil: number,
+    burnDps: number,
+    burnAttacker: Player?,
+    blindUntil: number,
+    weaponId: string,
+    onEliminated: (killer: Player?, weaponId: string, isHeadshot: boolean) -> (),
 }
 
 type ActiveDome = {
@@ -64,6 +87,8 @@ type PlayerCombatState = {
     ammoInMag: { number },
     reserveAmmo: { number },
     lastFireAt: { number },
+    burstShotsUsed: { number },
+    burstWindowStart: { number },
     lastMeleeAt: number,
     lastEquipAt: number,
     equipReadyAt: number,
@@ -78,6 +103,7 @@ type PlayerCombatState = {
     riotShieldRaised: boolean,
     isCrouching: boolean,
     isAirborne: boolean,
+    serverImmobilized: boolean,
     prevRootPos: Vector3?,
     warHornUntil: number,
     frozenUntil: number,
@@ -113,11 +139,13 @@ local CombatService = {}
 local states: { [Player]: PlayerCombatState? } = {}
 local activeContext: ActiveMatchContext? = nil
 local worldDataRef: ArchKit.ExportedWorldData? = nil
+local duelBots: { DuelBotTarget } = {}
 local activeDomes: { ActiveDome } = {}
 local activeTripmines: { ActiveTripmine } = {}
 local nextDeployableId = 1
 local heartbeatConn: RBXScriptConnection? = nil
 local rangeTargetCallback: ((Player, string) -> ())? = nil
+local lastJumpPadTriggerAt: { [Player]: number? } = {}
 
 local function isFiniteNumber(v: number): boolean
     return v == v and math.abs(v) < math.huge
@@ -145,6 +173,8 @@ local function getOrCreateState(player: Player): PlayerCombatState
         ammoInMag = { 20, 13, 0, 1 },
         reserveAmmo = { 100, 91, 0, 0 },
         lastFireAt = { 0, 0, 0, 0 },
+        burstShotsUsed = { 0, 0, 0, 0 },
+        burstWindowStart = { 0, 0, 0, 0 },
         lastMeleeAt = 0,
         lastEquipAt = 0,
         equipReadyAt = 0,
@@ -159,6 +189,7 @@ local function getOrCreateState(player: Player): PlayerCombatState
         riotShieldRaised = false,
         isCrouching = false,
         isAirborne = false,
+        serverImmobilized = false,
         prevRootPos = nil,
         warHornUntil = 0,
         frozenUntil = 0,
@@ -206,18 +237,21 @@ end
 
 local function syncLoadoutToClient(player: Player, st: PlayerCombatState): ()
     local ctx = activeContext
+    local reloadRem = if st.reloadSlot > 0 then math.max(0, st.reloadFinishAt - os.clock()) else 0
     Remotes.Get("LoadoutState"):FireClient(player, {
         equippedLoadout = st.loadout,
         equippedSlot = st.equippedSlot,
         ammoInMag = st.ammoInMag,
         reserveAmmo = st.reserveAmmo,
+        reloadingSlot = st.reloadSlot,
+        reloadRemainingSec = reloadRem,
         swapsUsed = st.swapsUsed,
         maxSwaps = if ctx ~= nil then ctx.maxSwaps else 99,
         bannedWeapons = if ctx ~= nil then ctx.bannedWeapons else {},
     })
 end
 
-local function applyPlayerMoveSpeed(player: Player, st: PlayerCombatState): ()
+local function applyPlayerMoveSpeed(player: Player, st: PlayerCombatState, forceSync: boolean?): ()
     local char = player.Character
     if char == nil then
         return
@@ -227,17 +261,25 @@ local function applyPlayerMoveSpeed(player: Player, st: PlayerCombatState): ()
         return
     end
     local now = os.clock()
-    if now < st.frozenUntil or now < st.stunUntil then
-        hum.WalkSpeed = 0
-        hum.JumpHeight = 0
+    local immobilized = now < st.frozenUntil or now < st.stunUntil
+    if immobilized then
+        if not st.serverImmobilized or forceSync then
+            st.serverImmobilized = true
+            hum.WalkSpeed = 0
+            hum.JumpHeight = 0
+        end
         return
     end
-    hum.JumpHeight = GameConfig.PHYSICS.jumpHeightStuds
-    local spec = WeaponConfig.Get(st.loadout[st.equippedSlot])
-    local weaponMod = if spec ~= nil then (1 + spec.moveSpeedModifierPct / 100) else 1
-    local hornMult = if now < st.warHornUntil then (1 + BallisticsConfig.WAR_HORN_SPEED_BOOST_PCT / 100) else 1
-    local slowMult = if now < st.slowUntil then (1 - math.clamp(st.slowPct, 0, 0.7)) else 1
-    hum.WalkSpeed = math.max(4, GameConfig.PHYSICS.walkSpeedStuds * weaponMod * hornMult * slowMult)
+    -- WHY: Avoid writing WalkSpeed every server Heartbeat so server replication never fights client sprint/crouch/ADS
+    if st.serverImmobilized or forceSync then
+        st.serverImmobilized = false
+        hum.JumpHeight = GameConfig.PHYSICS.jumpHeightStuds
+        local spec = WeaponConfig.Get(st.loadout[st.equippedSlot])
+        local weaponMod = if spec ~= nil then (1 + spec.moveSpeedModifierPct / 100) else 1
+        local hornMult = if now < st.warHornUntil then (1 + BallisticsConfig.WAR_HORN_SPEED_BOOST_PCT / 100) else 1
+        local slowMult = if now < st.slowUntil then (1 - math.clamp(st.slowPct, 0, 0.7)) else 1
+        hum.WalkSpeed = math.max(4, GameConfig.PHYSICS.sprintSpeedStuds * weaponMod * hornMult * slowMult)
+    end
 end
 
 function CombatService.AreEnemies(a: Player, b: Player): boolean
@@ -269,15 +311,187 @@ function CombatService.SetRangeTargetCallback(cb: ((Player, string) -> ())?): ()
     rangeTargetCallback = cb
 end
 
-function CombatService.SetActiveMatchContext(ctx: ActiveMatchContext?): ()
-    activeContext = ctx
+function CombatService.ClearDeployablesForRound(): ()
+    for _, dome in activeDomes do
+        if dome.model ~= nil and dome.model.Parent ~= nil then
+            dome.model:Destroy()
+        end
+    end
     table.clear(activeDomes)
     for _, tm in activeTripmines do
-        if tm.part ~= nil then
+        if tm.part ~= nil and tm.part.Parent ~= nil then
             tm.part:Destroy()
         end
     end
     table.clear(activeTripmines)
+    ProjectileService.ClearAll()
+end
+
+function CombatService.SetActiveMatchContext(ctx: ActiveMatchContext?): ()
+    activeContext = ctx
+    CombatService.ClearDeployablesForRound()
+    if ctx == nil then
+        table.clear(duelBots)
+    end
+end
+
+function CombatService.SetCombatAllowed(allowed: boolean): ()
+    if activeContext ~= nil then
+        activeContext.isCombatAllowed = allowed
+    end
+end
+
+function CombatService.RegisterDuelBot(bot: DuelBotTarget): ()
+    table.insert(duelBots, bot)
+end
+
+function CombatService.ClearDuelBots(): ()
+    table.clear(duelBots)
+end
+
+function CombatService.SyncPlayerState(player: Player): ()
+    local st = states[player]
+    if st ~= nil then
+        syncLoadoutToClient(player, st)
+    end
+end
+
+function CombatService.DamageDuelBot(
+    attacker: Player,
+    bot: DuelBotTarget,
+    weaponSpec: WeaponConfig.WeaponSpec,
+    rawDamage: number,
+    isHeadshot: boolean,
+    hitPos: Vector3
+): boolean
+    if bot.dead or rawDamage <= 0 then
+        return false
+    end
+    local ctx = activeContext
+    if ctx ~= nil then
+        local aTeam = ctx.teamsByPlayer[attacker]
+        if aTeam ~= nil and aTeam == bot.team then
+            return false
+        end
+    end
+
+    local now = os.clock()
+    local finalDamage = rawDamage
+    if now < bot.frozenUntil then
+        finalDamage *= (1 - BallisticsConfig.FREEZE_RAY_DAMAGE_REDUCTION)
+    end
+
+    bot.hp = math.max(0, bot.hp - finalDamage)
+    if bot.humanoid.Parent ~= nil then
+        bot.humanoid.Health = bot.hp
+    end
+    if bot.hpLabel ~= nil then
+        bot.hpLabel.Text = `{bot.name} • {math.ceil(bot.hp)} HP`
+    end
+
+    local killed = bot.hp <= 0
+    local inSmoke = ProjectileService.IsPointInSmoke(hitPos)
+    Remotes.Get("DamageFeedback"):FireClient(
+        attacker,
+        -1,
+        math.round(finalDamage * 10) / 10,
+        isHeadshot,
+        killed,
+        hitPos,
+        weaponSpec.id,
+        if inSmoke then "Smoked" else nil
+    )
+
+    if killed then
+        bot.dead = true
+        bot.onEliminated(attacker, weaponSpec.id, isHeadshot)
+    end
+    return true
+end
+
+function CombatService.ApplyBotDamageToPlayer(
+    bot: DuelBotTarget,
+    victim: Player,
+    weaponSpec: WeaponConfig.WeaponSpec,
+    rawDamage: number,
+    isHeadshot: boolean,
+    hitPos: Vector3
+): boolean
+    local st = states[victim]
+    if st == nil or st.dead or rawDamage <= 0 then
+        return false
+    end
+    local now = os.clock()
+
+    -- Katana deflect reflects bot shots right back into the bot
+    if now < st.katanaDeflectUntil and not weaponSpec.bypassKatanaDeflect then
+        Remotes.Get("DamageFeedback"):FireClient(victim, -1, 0, false, false, hitPos, weaponSpec.id, "KatanaDeflect")
+        CombatService.DamageDuelBot(victim, bot, weaponSpec, rawDamage, isHeadshot, bot.rootPart.Position)
+        Remotes.Get("WeaponFx"):FireAllClients(victim.UserId, weaponSpec.id, hitPos, bot.rootPart.Position, Vector3.yAxis, true, true, isHeadshot)
+        return false
+    end
+
+    -- Riot Shield directional block against bot gunfire
+    local victimWeaponId = st.loadout[st.equippedSlot]
+    local hasRiotShield = false
+    for _, id in st.loadout do
+        if id == "riot_shield" then
+            hasRiotShield = true
+            break
+        end
+    end
+    if hasRiotShield and st.riotShieldHp > 0 and not weaponSpec.bypassRiotShield then
+        local vChar = victim.Character
+        local vRoot = if vChar ~= nil then vChar:FindFirstChild("HumanoidRootPart") else nil
+        if vRoot ~= nil and vRoot:IsA("BasePart") then
+            local toBot = bot.rootPart.Position - vRoot.Position
+            if toBot.Magnitude > 0.1 then
+                local dot = vRoot.CFrame.LookVector:Dot(toBot.Unit)
+                local frontArc = if st.riotShieldRaised then 0.2 else 0.45
+                local shieldActive = (victimWeaponId == "riot_shield" and dot > frontArc)
+                    or (victimWeaponId ~= "riot_shield" and dot < -0.55)
+                if shieldActive then
+                    st.riotShieldHp = math.max(0, st.riotShieldHp - rawDamage)
+                    Remotes.Get("DamageFeedback"):FireClient(victim, victim.UserId, 0, false, false, hitPos, weaponSpec.id, "RiotShield")
+                    return false
+                end
+            end
+        end
+    end
+
+    local finalDamage = rawDamage
+    if now < st.frozenUntil or now < st.thawArmorUntil then
+        finalDamage *= (1 - BallisticsConfig.FREEZE_RAY_DAMAGE_REDUCTION)
+    end
+
+    st.lastDamageAt = now
+    st.lastDamagedByWeapon = weaponSpec.id
+    st.lastHeadshot = isHeadshot
+
+    local remaining = finalDamage
+    if st.shieldHp > 0 then
+        local absorbed = math.min(st.shieldHp, remaining)
+        st.shieldHp -= absorbed
+        remaining -= absorbed
+    end
+    st.hp = math.max(0, st.hp - remaining)
+
+    local char = victim.Character
+    if char ~= nil then
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if hum ~= nil then
+            hum.Health = st.hp + st.shieldHp
+        end
+    end
+
+    if st.hp <= 0 then
+        st.dead = true
+        local ctx = activeContext
+        if ctx ~= nil then
+            ctx.onElimination(nil, victim, weaponSpec.id, isHeadshot, nil)
+        end
+    end
+    return true
 end
 
 function CombatService.ResetPlayerForRound(
@@ -308,6 +522,7 @@ function CombatService.ResetPlayerForRound(
     st.reloadFinishAt = 0
     st.reloadSlot = 0
     st.reloadToken += 1
+    st.jungleMagFlipped = false
     st.swapsUsed = 0
     st.katanaDeflectUntil = 0
     st.katanaCooldownUntil = 0
@@ -315,6 +530,7 @@ function CombatService.ResetPlayerForRound(
     st.riotShieldRaised = false
     st.isCrouching = false
     st.isAirborne = false
+    st.serverImmobilized = false
     st.prevRootPos = nil
     st.warHornUntil = 0
     st.frozenUntil = 0
@@ -325,6 +541,11 @@ function CombatService.ResetPlayerForRound(
     st.burnUntil = 0
     st.blindUntil = 0
     st.stunUntil = 0
+    st.grapplerCooldownUntil = 0
+    st.warHornCooldownUntil = 0
+    st.medkitCooldownUntil = 0
+    st.trowelCooldownUntil = 0
+    st.maulSlamCooldownUntil = 0
     st.rngDiceRolls = 0
     st.lastAttacker = nil
     st.lastAssistPlayer = nil
@@ -347,6 +568,8 @@ function CombatService.ResetPlayerForRound(
     for slot = 1, 4 do
         refillSlotAmmo(st, slot)
         st.lastFireAt[slot] = 0
+        st.burstShotsUsed[slot] = 0
+        st.burstWindowStart[slot] = 0
     end
 
     local char = player.Character
@@ -357,7 +580,7 @@ function CombatService.ResetPlayerForRound(
             hum.Health = st.hp + st.shieldHp
         end
     end
-    applyPlayerMoveSpeed(player, st)
+    applyPlayerMoveSpeed(player, st, true)
     syncLoadoutToClient(player, st)
 end
 
@@ -539,7 +762,24 @@ function CombatService.ApplyHitDamage(
     return true
 end
 
-function CombatService.DamageWorldProp(attacker: Player, part: BasePart, amount: number, hitPos: Vector3): boolean
+function CombatService.DamageWorldProp(
+    attacker: Player,
+    part: BasePart,
+    amount: number,
+    hitPos: Vector3,
+    isHeadshot: boolean?,
+    weaponSpec: WeaponConfig.WeaponSpec?
+): boolean
+    local wSpec = weaponSpec or WeaponConfig.GetOrError("assault_rifle")
+    local isHead = if isHeadshot ~= nil then isHeadshot else (part.Name == "Head")
+
+    -- Check active Duel Bots first
+    for _, bot in duelBots do
+        if not bot.dead and part:IsDescendantOf(bot.model) then
+            return CombatService.DamageDuelBot(attacker, bot, wSpec, amount, isHead, hitPos)
+        end
+    end
+
     local wd = worldDataRef
     if wd == nil then
         return false
@@ -570,6 +810,15 @@ function CombatService.DamageWorldProp(attacker: Player, part: BasePart, amount:
                     end
                 end
             end
+            for _, bot in duelBots do
+                if not bot.dead then
+                    local dist = (bot.rootPart.Position - part.Position).Magnitude
+                    if dist <= 16 then
+                        local splash = CombatMath.ComputeSplashDamage(75, 25, dist, 16)
+                        CombatService.DamageDuelBot(attacker, bot, spec, splash, false, bot.rootPart.Position)
+                    end
+                end
+            end
         end
         return true
     end
@@ -586,14 +835,39 @@ function CombatService.DamageWorldProp(attacker: Player, part: BasePart, amount:
         if part:IsDescendantOf(bot.model) then
             local now = os.clock()
             if bot.kind == "Red150" then
-                bot.humanoid.Health = math.max(0, bot.humanoid.Health - amount)
-                Remotes.Get("DamageFeedback"):FireClient(attacker, 0, amount, part.Name == "Head", bot.humanoid.Health <= 0, hitPos, "range", nil)
-                if bot.humanoid.Health <= 0 then
+                if bot.model:GetAttribute("Respawning") == true then
+                    return true
+                end
+                local nextHp = math.max(0, bot.humanoid.Health - amount)
+                bot.humanoid.Health = if nextHp <= 0 then 0.01 else nextHp
+                local killed = nextHp <= 0
+                if bot.dpsLabel ~= nil then
+                    bot.dpsLabel.Text = if killed then "ELIMINATED" else `{math.ceil(nextHp)} / 150 HP`
+                end
+                Remotes.Get("DamageFeedback"):FireClient(attacker, 0, math.round(amount * 10) / 10, isHead, killed, hitPos, wSpec.id, nil)
+                if killed then
+                    bot.model:SetAttribute("Respawning", true)
+                    for _, desc in bot.model:GetDescendants() do
+                        if desc:IsA("BasePart") then
+                            desc.Transparency = 1
+                            desc.CanQuery = false
+                        end
+                    end
                     task.delay(2.0, function()
                         if bot.model.Parent ~= nil then
                             bot.humanoid.MaxHealth = 150
                             bot.humanoid.Health = 150
                             bot.model:PivotTo(bot.spawnCFrame)
+                            for _, desc in bot.model:GetDescendants() do
+                                if desc:IsA("BasePart") then
+                                    desc.Transparency = 0
+                                    desc.CanQuery = true
+                                end
+                            end
+                            bot.model:SetAttribute("Respawning", false)
+                            if bot.dpsLabel ~= nil then
+                                bot.dpsLabel.Text = "150 HP"
+                            end
                         end
                     end)
                 end
@@ -606,7 +880,7 @@ function CombatService.DamageWorldProp(attacker: Player, part: BasePart, amount:
                 if bot.dpsLabel ~= nil then
                     bot.dpsLabel.Text = `TOTAL: {math.round(bot.totalDamage)} | DPS: {math.round(amount * 4)}`
                 end
-                Remotes.Get("DamageFeedback"):FireClient(attacker, 0, amount, part.Name == "Head", false, hitPos, "range", nil)
+                Remotes.Get("DamageFeedback"):FireClient(attacker, 0, math.round(amount * 10) / 10, isHead, false, hitPos, wSpec.id, nil)
             end
             return true
         end
@@ -622,12 +896,61 @@ function CombatService.DamageWorldProp(attacker: Player, part: BasePart, amount:
             elseif rangeTargetCallback ~= nil then
                 rangeTargetCallback(attacker, target.id)
             end
-            Remotes.Get("DamageFeedback"):FireClient(attacker, 0, amount, true, true, hitPos, "target", nil)
+            Remotes.Get("DamageFeedback"):FireClient(attacker, 0, math.round(amount * 10) / 10, true, true, hitPos, wSpec.id, nil)
             return true
         end
     end
 
     return false
+end
+
+local function damageBotsInRadius(
+    attacker: Player,
+    center: Vector3,
+    radius: number,
+    maxDamage: number,
+    weaponSpec: WeaponConfig.WeaponSpec,
+    statusEffect: string?,
+    statusDuration: number?
+): ()
+    local now = os.clock()
+    for _, bot in duelBots do
+        if not bot.dead then
+            local dist = (bot.rootPart.Position - center).Magnitude
+            if dist <= radius then
+                if statusEffect == "Freeze" then
+                    local dur = statusDuration or BallisticsConfig.FREEZE_RAY_FREEZE_SEC
+                    bot.frozenUntil = math.max(bot.frozenUntil, now + dur)
+                    bot.slowUntil = math.max(bot.slowUntil, now + dur + BallisticsConfig.FREEZE_RAY_SLOW_SEC)
+                elseif statusEffect == "Blind" then
+                    bot.blindUntil = math.max(bot.blindUntil, now + (statusDuration or BallisticsConfig.FLASHBANG_BLIND_SEC))
+                elseif statusEffect == "Burn" then
+                    bot.burnUntil = math.max(bot.burnUntil, now + (statusDuration or 2.0))
+                    bot.burnDps = 12.5
+                    bot.burnAttacker = attacker
+                end
+                if maxDamage > 0 then
+                    local splash = CombatMath.ComputeSplashDamage(maxDamage, maxDamage * 0.25, dist, radius)
+                    if splash > 0 then
+                        CombatService.DamageDuelBot(attacker, bot, weaponSpec, splash, false, bot.rootPart.Position)
+                    end
+                end
+            end
+        end
+    end
+
+    local wd = worldDataRef
+    if wd ~= nil and maxDamage > 0 then
+        for _, rBot in wd.rangeBots do
+            local dist = (rBot.rootPart.Position - center).Magnitude
+            if dist <= radius then
+                local splash = CombatMath.ComputeSplashDamage(maxDamage, maxDamage * 0.25, dist, radius)
+                if splash > 0 then
+                    CombatService.DamageWorldProp(attacker, rBot.rootPart, splash, rBot.rootPart.Position, false, weaponSpec)
+                end
+            end
+        end
+    end
 end
 
 local function checkRateLimit(st: PlayerCombatState, now: number): boolean
@@ -649,6 +972,9 @@ local function isBlockedByHolodome(origin: Vector3, hitDist: number, unitDir: Ve
     return false, nil
 end
 
+local hitscanRayParams = RaycastParams.new()
+hitscanRayParams.FilterType = Enum.RaycastFilterType.Exclude
+
 local function executeHitscanRay(
     player: Player,
     spec: WeaponConfig.WeaponSpec,
@@ -664,15 +990,18 @@ local function executeHitscanRay(
     local headScale = if spec.id == "sniper" then BallisticsConfig.SNIPER_HEAD_HITBOX_SCALE else 1.0
     local maxRange = if spec.rangeStuds > 0 then spec.rangeStuds else 450
 
-    local params = RaycastParams.new()
-    params.FilterType = Enum.RaycastFilterType.Exclude
     local excludeList: { Instance } = {}
     if char ~= nil then
         table.insert(excludeList, char)
     end
-    params.FilterDescendantsInstances = excludeList
+    for _, bot in duelBots do
+        if not bot.dead and bot.model.Parent ~= nil then
+            table.insert(excludeList, bot.model)
+        end
+    end
+    hitscanRayParams.FilterDescendantsInstances = excludeList
 
-    local worldHit = Workspace:Raycast(origin, dir * maxRange, params)
+    local worldHit = Workspace:Raycast(origin, dir * maxRange, hitscanRayParams)
     local wallDist = if worldHit ~= nil then worldHit.Distance else maxRange
     local worldPos = if worldHit ~= nil then worldHit.Position else origin + dir * maxRange
 
@@ -683,8 +1012,8 @@ local function executeHitscanRay(
         return
     end
 
-    -- Check rewound player hitboxes along ray
-    type HitCandidate = { target: Player, dist: number, isHead: boolean, hitPos: Vector3 }
+    -- Check rewound player hitboxes AND active Duel Bots along ray
+    type HitCandidate = { target: Player?, bot: DuelBotTarget?, dist: number, isHead: boolean, hitPos: Vector3 }
     local candidates: { HitCandidate } = {}
 
     for _, target in Players:GetPlayers() do
@@ -703,6 +1032,7 @@ local function executeHitscanRay(
         if tHead ~= nil then
             table.insert(candidates, {
                 target = target,
+                bot = nil,
                 dist = tHead,
                 isHead = true,
                 hitPos = origin + dir * tHead,
@@ -713,6 +1043,39 @@ local function executeHitscanRay(
         if tTorso ~= nil then
             table.insert(candidates, {
                 target = target,
+                bot = nil,
+                dist = tTorso,
+                isHead = false,
+                hitPos = origin + dir * tTorso,
+            })
+        end
+    end
+
+    local ctx = activeContext
+    local shooterTeam = if ctx ~= nil then ctx.teamsByPlayer[player] else nil
+    for _, bot in duelBots do
+        if bot.dead or bot.model.Parent == nil then
+            continue
+        end
+        if shooterTeam ~= nil and shooterTeam == bot.team then
+            continue
+        end
+        local tHead = LagCompService.RayIntersectsSphere(origin, dir, wallDist, bot.headPart.Position, 0.92 * headScale)
+        if tHead ~= nil then
+            table.insert(candidates, {
+                target = nil,
+                bot = bot,
+                dist = tHead,
+                isHead = true,
+                hitPos = origin + dir * tHead,
+            })
+            continue
+        end
+        local tTorso = LagCompService.RayIntersectsBox(origin, dir, wallDist, bot.rootPart.Position, Vector3.new(1.35, 1.85, 1.0))
+        if tTorso ~= nil then
+            table.insert(candidates, {
+                target = nil,
+                bot = bot,
                 dist = tTorso,
                 isHead = false,
                 hitPos = origin + dir * tTorso,
@@ -725,25 +1088,42 @@ local function executeHitscanRay(
     end)
 
     local hitsApplied = 0
+    local fxEndPos = worldPos
+    local fxNormal = if worldHit ~= nil then worldHit.Normal else -dir
+    local fxHitSomething = worldHit ~= nil
+    local fxHeadshot = false
+
     for _, cand in candidates do
         if hitsApplied >= pierceMax then
             break
         end
         local dmg = damageOverride or CombatMath.ComputeDropoffDamage(spec, cand.dist, cand.isHead)
+        local isCrit = cand.isHead
         -- Energy Rifle: only bounce shots deal 60 crit; direct hits deal 20
         if spec.id == "energy_rifle" then
             dmg = CombatMath.ComputeEnergyRifleDamage(spec.maxBounces - bouncesLeft)
+            isCrit = (spec.maxBounces - bouncesLeft) >= 1
         end
-        CombatService.ApplyHitDamage(
-            player,
-            cand.target,
-            spec,
-            dmg,
-            if spec.id == "energy_rifle" then (spec.maxBounces - bouncesLeft >= 1) else cand.isHead,
-            cand.hitPos,
-            spec.bypassRiotShield,
-            spec.bypassKatanaDeflect
-        )
+        if cand.target ~= nil then
+            CombatService.ApplyHitDamage(
+                player,
+                cand.target,
+                spec,
+                dmg,
+                isCrit,
+                cand.hitPos,
+                spec.bypassRiotShield,
+                spec.bypassKatanaDeflect
+            )
+        elseif cand.bot ~= nil then
+            CombatService.DamageDuelBot(player, cand.bot, spec, dmg, isCrit, cand.hitPos)
+        end
+        fxEndPos = cand.hitPos
+        fxNormal = -dir
+        fxHitSomething = true
+        if isCrit then
+            fxHeadshot = true
+        end
         hitsApplied += 1
     end
 
@@ -763,7 +1143,16 @@ local function executeHitscanRay(
                 end
             end
         else
-            CombatService.DamageWorldProp(player, hitPart, spec.damage, worldPos)
+            local isHead = hitPart.Name == "Head"
+            local propDmg = damageOverride or CombatMath.ComputeDropoffDamage(spec, worldHit.Distance, isHead)
+            if spec.id == "energy_rifle" then
+                propDmg = CombatMath.ComputeEnergyRifleDamage(spec.maxBounces - bouncesLeft)
+                isHead = (spec.maxBounces - bouncesLeft) >= 1
+            end
+            CombatService.DamageWorldProp(player, hitPart, propDmg, worldPos, isHead, spec)
+            if isHead then
+                fxHeadshot = true
+            end
         end
     end
 
@@ -771,11 +1160,11 @@ local function executeHitscanRay(
         player.UserId,
         spec.id,
         origin,
-        worldPos,
-        if worldHit ~= nil then worldHit.Normal else -dir,
-        true,
+        fxEndPos,
+        fxNormal,
+        fxHitSomething,
         bouncesLeft < spec.maxBounces,
-        false
+        fxHeadshot
     )
 
     -- Energy Rifle bounce ricochet (0 deg redirection -> pure reflection)
@@ -826,6 +1215,10 @@ local function handleFire(
     if st == nil or st.dead then
         return
     end
+    local ctx = activeContext
+    if ctx ~= nil and not ctx.isCombatAllowed then
+        return
+    end
     local now = os.clock()
     if now < st.frozenUntil or now < st.stunUntil or not checkRateLimit(st, now) then
         return
@@ -866,8 +1259,22 @@ local function handleFire(
     elseif now < st.equipReadyAt then
         return
     end
-    if not isQuickAction and (now - st.lastFireAt[slot]) < spec.fireIntervalSec * 0.85 then
-        return
+    if not isQuickAction then
+        local burstCount, burstDelay = CombatMath.ParseBurstSpec(spec.fireMode)
+        if burstCount > 1 then
+            local elapsedSinceBurst = now - (st.burstWindowStart[slot] or 0)
+            local used = st.burstShotsUsed[slot] or 0
+            if used == 0 or elapsedSinceBurst >= spec.fireIntervalSec * 0.80 then
+                st.burstWindowStart[slot] = now
+                st.burstShotsUsed[slot] = 1
+            elseif used < burstCount and (now - st.lastFireAt[slot]) >= burstDelay * 0.68 then
+                st.burstShotsUsed[slot] = used + 1
+            else
+                return
+            end
+        elseif (now - st.lastFireAt[slot]) < spec.fireIntervalSec * 0.85 then
+            return
+        end
     end
 
     -- Cancel reload on shotgun/semi-auto fire if mag has rounds
@@ -939,6 +1346,7 @@ local function handleFire(
             end
         end
     elseif delivery == "ConeStream" then
+        Remotes.Get("WeaponFx"):FireAllClients(player.UserId, spec.id, safeOrigin, safeOrigin + unitDir * 24, -unitDir, false, false, false)
         for _, target in Players:GetPlayers() do
             if not CombatService.AreEnemies(player, target) then
                 continue
@@ -953,8 +1361,28 @@ local function handleFire(
                 end
             end
         end
+        for _, bot in duelBots do
+            if not bot.dead then
+                local delta = bot.rootPart.Position - safeOrigin
+                if delta.Magnitude <= 26 and (delta.Magnitude < 1 or delta.Unit:Dot(unitDir) > 0.75) then
+                    CombatService.DamageDuelBot(player, bot, spec, spec.damage * spec.fireIntervalSec, false, bot.rootPart.Position)
+                    bot.burnUntil = math.max(bot.burnUntil, now + 2.0)
+                    bot.burnDps = 12.5
+                    bot.burnAttacker = player
+                end
+            end
+        end
+        local wd = worldDataRef
+        if wd ~= nil then
+            for _, rBot in wd.rangeBots do
+                local delta = rBot.rootPart.Position - safeOrigin
+                if delta.Magnitude <= 26 and (delta.Magnitude < 1 or delta.Unit:Dot(unitDir) > 0.75) then
+                    CombatService.DamageWorldProp(player, rBot.rootPart, spec.damage * spec.fireIntervalSec, rBot.rootPart.Position, false, spec)
+                end
+            end
+        end
     elseif delivery:find("Melee") == 1 then
-        local reach = math.max(spec.rangeStuds, 6)
+        local reach = math.max(spec.rangeStuds, 7.5)
         for _, target in Players:GetPlayers() do
             if not CombatService.AreEnemies(player, target) then
                 continue
@@ -967,6 +1395,27 @@ local function handleFire(
                     local isBack = CombatMath.IsBackstabAngle(unitDir, tRoot.CFrame.LookVector, delta)
                     local dmg = if isBack and (spec.id == "knife" or spec.id == "glast_shard") then spec.criticalDamage else spec.damage
                     CombatService.ApplyHitDamage(player, target, spec, dmg, isBack, tRoot.Position, false, true)
+                end
+            end
+        end
+        for _, bot in duelBots do
+            if not bot.dead then
+                local delta = bot.rootPart.Position - safeOrigin
+                if delta.Magnitude <= reach and (delta.Magnitude < 1 or delta.Unit:Dot(unitDir) > 0.35) then
+                    local isBack = CombatMath.IsBackstabAngle(unitDir, bot.rootPart.CFrame.LookVector, delta)
+                    local dmg = if isBack and (spec.id == "knife" or spec.id == "glast_shard") then spec.criticalDamage else spec.damage
+                    CombatService.DamageDuelBot(player, bot, spec, dmg, isBack, bot.rootPart.Position)
+                end
+            end
+        end
+        local wd = worldDataRef
+        if wd ~= nil then
+            for _, rBot in wd.rangeBots do
+                local delta = rBot.rootPart.Position - safeOrigin
+                if delta.Magnitude <= reach and (delta.Magnitude < 1 or delta.Unit:Dot(unitDir) > 0.35) then
+                    local isBack = CombatMath.IsBackstabAngle(unitDir, rBot.rootPart.CFrame.LookVector, delta)
+                    local dmg = if isBack and (spec.id == "knife" or spec.id == "glast_shard") then spec.criticalDamage else spec.damage
+                    CombatService.DamageWorldProp(player, rBot.rootPart, dmg, rBot.rootPart.Position, isBack, spec)
                 end
             end
         end
@@ -991,7 +1440,6 @@ local function handleFire(
     elseif delivery == "DeployableDome" then
         local id = nextDeployableId
         nextDeployableId += 1
-        local ctx = activeContext
         local team = if ctx ~= nil then (ctx.teamsByPlayer[player] or 0) else 0
         local domePos = safeOrigin + unitDir * 4
         local domeModel = Instance.new("Model")
@@ -1036,7 +1484,6 @@ local function handleFire(
     elseif delivery == "ProximityMine" then
         local id = nextDeployableId
         nextDeployableId += 1
-        local ctx = activeContext
         local team = if ctx ~= nil then (ctx.teamsByPlayer[player] or 0) else 0
         local countForOwner = 0
         local oldestIdx: number? = nil
@@ -1104,9 +1551,42 @@ local function handleFire(
                 st.grapplerCooldownUntil = now + BallisticsConfig.GRAPPLER_MISS_CD_SEC
             end
         end
+    elseif delivery == "PlacePad" then
+        while #st.jumpPadParts >= 3 do
+            local old = table.remove(st.jumpPadParts, 1)
+            if old ~= nil and old.Parent ~= nil then
+                old:Destroy()
+            end
+        end
+        local ray = Workspace:Raycast(safeOrigin, unitDir * 14, params)
+        local padPos = if ray ~= nil then ray.Position + Vector3.new(0, 0.25, 0) else root.Position + Vector3.new(unitDir.X * 5, -2.5, unitDir.Z * 5)
+        local pad = Instance.new("Part")
+        pad.Name = `PlayerJumpPad_{player.UserId}`
+        pad.Size = Vector3.new(5.5, 0.4, 5.5)
+        pad.CFrame = CFrame.new(padPos)
+        pad.Anchored = true
+        pad.CanCollide = false
+        pad.CanQuery = false
+        pad.Material = Enum.Material.Neon
+        pad.Color = Color3.fromRGB(0, 210, 255)
+        pad.Parent = Workspace
+        table.insert(st.jumpPadParts, pad)
+        task.delay(BallisticsConfig.JUMP_PAD_LIFETIME_SEC, function()
+            if pad.Parent ~= nil then
+                pad:Destroy()
+            end
+        end)
     else
-        -- Stepped projectile delivery
-        ProjectileService.SpawnProjectile(player, spec, safeOrigin, unitDir, chargeRatio, 0)
+        -- Stepped projectile delivery (supports multi-pellet projectile weapons like Distortion)
+        if spec.pellets > 1 then
+            local spread = CombatMath.ComputeSpreadConeAngle(spec, isScoped or isAds, moveSpeed, false, st.isCrouching, st.isAirborne)
+            local dirs = CombatMath.ComputeShotgunPelletDirs(unitDir, spec.pellets, spread, math.floor(now * 10000))
+            for _, shotDir in dirs do
+                ProjectileService.SpawnProjectile(player, spec, safeOrigin, shotDir, chargeRatio, 0)
+            end
+        else
+            ProjectileService.SpawnProjectile(player, spec, safeOrigin, unitDir, chargeRatio, 0)
+        end
     end
 
     syncLoadoutToClient(player, st)
@@ -1129,6 +1609,10 @@ local function handleAltFire(
     end
     local st = states[player]
     if st == nil or st.dead then
+        return
+    end
+    local ctx = activeContext
+    if ctx ~= nil and not ctx.isCombatAllowed then
         return
     end
     local now = os.clock()
@@ -1207,6 +1691,7 @@ local function handleAltFire(
                 end
             end
         end
+        damageBotsInRadius(player, root.Position, BallisticsConfig.MAUL_SLAM_RADIUS_STUDS, BallisticsConfig.MAUL_SLAM_DAMAGE, spec, nil, nil)
     end
 
     syncLoadoutToClient(player, st)
@@ -1353,6 +1838,7 @@ end
 
 function CombatService.ClearPlayer(player: Player): ()
     states[player] = nil
+    lastJumpPadTriggerAt[player] = nil
 end
 
 function CombatService.Start(): ()
@@ -1363,6 +1849,7 @@ function CombatService.Start(): ()
         HealPlayer = CombatService.HealPlayer,
         AreEnemies = CombatService.AreEnemies,
         DamageWorldProp = CombatService.DamageWorldProp,
+        DamageBotsInRadius = damageBotsInRadius,
         SpawnSpearPickup = function(_owner: Player, _pos: Vector3, _normal: Vector3) end,
     })
 
@@ -1385,6 +1872,13 @@ function CombatService.Start(): ()
                         model:Destroy()
                     end
                     table.remove(activeDomes, i)
+                end
+            end
+
+            -- Duel Bot burn DoT ticks
+            for _, bot in duelBots do
+                if not bot.dead and now < bot.burnUntil and bot.burnAttacker ~= nil then
+                    CombatService.DamageDuelBot(bot.burnAttacker, bot, WeaponConfig.GetOrError("molotov"), bot.burnDps * dt, false, bot.rootPart.Position)
                 end
             end
 
@@ -1418,6 +1912,17 @@ function CombatService.Start(): ()
                 local char = player.Character
                 local root = if char ~= nil then char:FindFirstChild("HumanoidRootPart") else nil
                 if root ~= nil and root:IsA("BasePart") then
+                    -- Deployed Jump Pads launch nearby players
+                    if now - (lastJumpPadTriggerAt[player] or 0) >= 0.45 then
+                        for _, pad in st.jumpPadParts do
+                            if pad.Parent ~= nil and (root.Position - pad.Position).Magnitude <= 4.2 then
+                                lastJumpPadTriggerAt[player] = now
+                                CombatService.ApplyBlastImpulseToPlayer(player, Vector3.new(0, 92, 0))
+                                break
+                            end
+                        end
+                    end
+
                     -- Active Katana projectile deflection
                     if now < st.katanaDeflectUntil then
                         ProjectileService.DeflectProjectilesInArc(
@@ -1450,7 +1955,7 @@ function CombatService.Start(): ()
                         end
                     end
                 end
-                applyPlayerMoveSpeed(player, st)
+                applyPlayerMoveSpeed(player, st, false)
             end
         end)
     end

@@ -158,17 +158,22 @@ function ArchKit.CreateSpawn(
     name: string,
     cframe: CFrame,
     teamColor: BrickColor?,
-    parent: Instance?
+    parent: Instance?,
+    enabled: boolean?
 ): SpawnLocation
+    -- WHY: Only LobbySpawn should accept default Roblox auto-spawns; arena spawns are teleport targets only
+    local isActiveSpawn = if enabled ~= nil then enabled else (name == "LobbySpawn")
     local s = Instance.new("SpawnLocation")
     s.Name = name
     s.Size = Vector3.new(6, 1, 6)
     s.CFrame = cframe
     s.Anchored = true
     s.CanCollide = false
+    s.CanQuery = false
+    s.CanTouch = false
     s.Transparency = 1
-    s.Enabled = teamColor == nil
-    s.Neutral = teamColor == nil
+    s.Enabled = isActiveSpawn
+    s.Neutral = isActiveSpawn
     if teamColor ~= nil then
         s.TeamColor = teamColor
     end

@@ -1,4 +1,5 @@
 --!strict
+local CollectionService = game:GetService("CollectionService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -158,6 +159,24 @@ local function isEnemyPlayer(player: Player): boolean
     return theirTeam ~= myTeam
 end
 
+local function applyRedHighlight(targetModel: Model, hitPulseActive: boolean, alwaysOnTop: boolean): ()
+    local existing = targetModel:FindFirstChild(HIGHLIGHT_NAME)
+    local hl: Highlight
+    if existing ~= nil and existing:IsA("Highlight") then
+        hl = existing
+    else
+        hl = Instance.new("Highlight")
+        hl.Name = HIGHLIGHT_NAME
+        hl.FillColor = HUDTheme.Tokens.color.enemyHighlightRed
+        hl.OutlineColor = HUDTheme.Tokens.color.enemyHighlightRed
+        hl.Parent = targetModel
+    end
+    hl.FillTransparency = if hitPulseActive then 0.68 else 0.88
+    hl.OutlineTransparency = if hitPulseActive then 0.0 else 0.15
+    hl.DepthMode = if alwaysOnTop then Enum.HighlightDepthMode.AlwaysOnTop else Enum.HighlightDepthMode.Occluded
+    hl.Enabled = true
+end
+
 local function updateCharacterHighlight(player: Player, now: number): ()
     local char = player.Character
     if char == nil then
@@ -165,34 +184,33 @@ local function updateCharacterHighlight(player: Player, now: number): ()
     end
     local existing = char:FindFirstChild(HIGHLIGHT_NAME)
     local isEnemy = isEnemyPlayer(player)
-    local highlightActive = false
-    if isEnemy then
-        if (ClientState.Match.isBeginner2v2 and ClientState.Match.phase == "Combat")
-            or (combatHighlightExpiryByUserId[player.UserId] or 0) > now
-        then
-            highlightActive = true
-        end
-    end
+    local inDuelPhase = ClientState.Match.phase == "Combat" or ClientState.Match.phase == "RoundCountdown"
+    local hitPulse = (combatHighlightExpiryByUserId[player.UserId] or 0) > now
+    local highlightActive = isEnemy and (inDuelPhase or hitPulse)
 
     if highlightActive then
-        local hl: Highlight
-        if existing ~= nil and existing:IsA("Highlight") then
-            hl = existing
-        else
-            hl = Instance.new("Highlight")
-            hl.Name = HIGHLIGHT_NAME
-            hl.FillColor = HUDTheme.Tokens.color.enemyHighlightRed
-            hl.OutlineColor = HUDTheme.Tokens.color.enemyHighlightRed
-            hl.FillTransparency = 0.82
-            hl.OutlineTransparency = 0.05
-            hl.DepthMode = if ClientState.Match.isBeginner2v2
-                then Enum.HighlightDepthMode.AlwaysOnTop
-                else Enum.HighlightDepthMode.Occluded
-            hl.Parent = char
-        end
-        hl.Enabled = true
+        applyRedHighlight(char, hitPulse, ClientState.Match.isBeginner2v2)
     elseif existing ~= nil then
         existing:Destroy()
+    end
+end
+
+local function updateDuelBotHighlights(now: number): ()
+    local inDuelPhase = ClientState.Match.active and (ClientState.Match.phase == "Combat" or ClientState.Match.phase == "RoundCountdown")
+    for _, inst in CollectionService:GetTagged("RivalsDuelBot") do
+        if inst:IsA("Model") then
+            local hum = inst:FindFirstChildOfClass("Humanoid")
+            local alive = hum ~= nil and hum.Health > 0
+            local hitPulse = (botHighlightExpiryByModel[inst] or 0) > now
+            if inDuelPhase and alive then
+                applyRedHighlight(inst, hitPulse, ClientState.Match.isBeginner2v2)
+            else
+                local existing = inst:FindFirstChild(HIGHLIGHT_NAME)
+                if existing ~= nil then
+                    existing:Destroy()
+                end
+            end
+        end
     end
 end
 
@@ -202,33 +220,36 @@ end
 
 local function triggerBotHighlightNear(hitPos: Vector3, durationSec: number): ()
     local bestModel: Model? = nil
-    local bestDist = 7.5
-    for _, inst in Workspace:GetDescendants() do
-        if inst:IsA("Model") and inst ~= localPlayer.Character and Players:GetPlayerFromCharacter(inst) == nil then
-            local hum = inst:FindFirstChildOfClass("Humanoid")
-            local root = inst:FindFirstChild("HumanoidRootPart") or inst.PrimaryPart
-            if hum ~= nil and root ~= nil and root:IsA("BasePart") then
-                local dist = (root.Position - hitPos).Magnitude
-                if dist < bestDist then
-                    bestDist = dist
-                    bestModel = inst
-                end
+    local bestDist = 9.0
+    local function consider(model: Model): ()
+        local hum = model:FindFirstChildOfClass("Humanoid")
+        local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+        if hum ~= nil and root ~= nil and root:IsA("BasePart") then
+            local dist = (root.Position - hitPos).Magnitude
+            if dist < bestDist then
+                bestDist = dist
+                bestModel = model
+            end
+        end
+    end
+    for _, inst in CollectionService:GetTagged("RivalsDuelBot") do
+        if inst:IsA("Model") then
+            consider(inst)
+        end
+    end
+    local world = Workspace:FindFirstChild("RivalsWorld")
+    local lobby = if world ~= nil then world:FindFirstChild("RivalsLobby") else nil
+    local range = if lobby ~= nil then lobby:FindFirstChild("ShootingRange") else nil
+    if range ~= nil then
+        for _, child in range:GetChildren() do
+            if child:IsA("Model") then
+                consider(child)
             end
         end
     end
     if bestModel ~= nil then
         botHighlightExpiryByModel[bestModel] = os.clock() + durationSec
-        local existing = bestModel:FindFirstChild(HIGHLIGHT_NAME)
-        if existing == nil then
-            local hl = Instance.new("Highlight")
-            hl.Name = HIGHLIGHT_NAME
-            hl.FillColor = HUDTheme.Tokens.color.enemyHighlightRed
-            hl.OutlineColor = HUDTheme.Tokens.color.enemyHighlightRed
-            hl.FillTransparency = 0.80
-            hl.OutlineTransparency = 0.05
-            hl.DepthMode = Enum.HighlightDepthMode.Occluded
-            hl.Parent = bestModel
-        end
+        applyRedHighlight(bestModel, true, false)
     end
 end
 
@@ -367,11 +388,14 @@ function ReplicationController.Init(): ()
                 end
             end
         end
+        updateDuelBotHighlights(now)
         for botModel, expiresAt in botHighlightExpiryByModel do
             if botModel.Parent == nil or now >= expiresAt then
-                local hl = botModel:FindFirstChild(HIGHLIGHT_NAME)
-                if hl ~= nil then
-                    hl:Destroy()
+                if not CollectionService:HasTag(botModel, "RivalsDuelBot") then
+                    local hl = botModel:FindFirstChild(HIGHLIGHT_NAME)
+                    if hl ~= nil then
+                        hl:Destroy()
+                    end
                 end
                 botHighlightExpiryByModel[botModel] = nil
             end

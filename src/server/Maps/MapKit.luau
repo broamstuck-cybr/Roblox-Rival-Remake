@@ -653,8 +653,13 @@ function MapKit.BuildBlockyNpc(
     local hum = Instance.new("Humanoid")
     hum.MaxHealth = maxHp
     hum.Health = maxHp
+    hum.BreakJointsOnDeath = false
     hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.Viewer
     hum.Parent = m
+    -- WHY: Disable permanent Dead state on anchored NPCs/Range Dummies so server-side HP reset revives cleanly
+    pcall(function()
+        hum:SetStateEnabled(Enum.HumanoidStateType.Dead, false)
+    end)
 
     m.PrimaryPart = hrp
     m:SetAttribute("HomeCFrame", spawnCf)

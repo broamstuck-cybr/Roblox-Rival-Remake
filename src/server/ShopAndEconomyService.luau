@@ -300,6 +300,11 @@ local function handleRangeAction(player: Player, rawAction: unknown, rawPayload:
     if not checkShopRateLimit(player) or typeof(rawAction) ~= "string" then
         return
     end
+    if rawAction == "RequestSync" then
+        DataService.SyncProfile(player)
+        CombatService.SyncPlayerState(player)
+        return
+    end
     if CombatService.IsPlayerInActiveMatch(player) then
         return
     end
