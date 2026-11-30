@@ -4,6 +4,7 @@ A 1:1 competitive Roblox RIVALS arena shooter remake built in pure `--!strict` L
 
 ## Table of Contents
 
+- [Live Screenshots](#live-screenshots)
 - [Overview](#overview)
 - [55-Weapon Arsenal (Update 25 Balance)](#55-weapon-arsenal-update-25-balance)
 - [Lobby, Shooting Range & 14 Maps](#lobby-shooting-range--14-maps)
@@ -19,9 +20,21 @@ A 1:1 competitive Roblox RIVALS arena shooter remake built in pure `--!strict` L
 - [Contributing](#contributing)
 - [License](#license)
 
+## Live Screenshots
+
+Captured directly from live Roblox Studio playtests of `build.rbxlx`:
+
+| Lobby & Duel Pads | Shooting Range |
+| :---: | :---: |
+| ![Lobby and Duel Pads](docs/screenshots/lobby.jpg) | ![Shooting Range](docs/screenshots/shooting_range.jpg) |
+
+| Pre-Round Loadout Selection | 1v1 Arena Match (`FIGHT!`) |
+| :---: | :---: |
+| ![Choose Loadout](docs/screenshots/loadout_pick.jpg) | ![Arena 1v1 Match](docs/screenshots/arena_combat.jpg) |
+
 ## Overview
 
-This repository implements the complete Roblox RIVALS Update 25 competitive loop in 45 strictly typed `--!strict` Luau modules (`21,421` total lines including the Lune verification suite), passing `luau-lsp analyze` (0 errors, 0 warnings), `selene` (`std = "roblox"`, 0 errors, 0 warnings), and `162` automated headless Lune tests covering weapons, ballistics, lag compensation, maps, Ranked rules, Arcade modes, economy, and UI state.
+This repository implements the complete Roblox RIVALS Update 25 competitive loop in 45 strictly typed `--!strict` Luau modules, passing `luau-lsp analyze` (0 errors, 0 warnings), `selene` (`std = "roblox"`, 0 errors, 0 warnings), and `257` automated headless Lune tests covering weapons, ballistics, lag compensation, maps, Ranked rules, Arcade modes, economy, and UI state.
 
 All 3D weapons, articulated first-person arms, HUD overlays, vignettes, scopes, and world arenas are constructed natively in Luau from Roblox engine primitives (`BasePart`, `Highlight`, `Beam`, `Frame`, `UIGradient`, `UICorner`, `UIStroke`) with zero external binary or copyrighted asset dependencies.
 
@@ -172,6 +185,7 @@ npm run check
 ```text
 .
 ├── docs/
+│   ├── screenshots/                   # Live Roblox Studio playtest screenshots
 │   ├── PHASE1_RIVALS_1TO1_DOSSIER.md  # Update 25 1:1 specification & source audit
 │   └── STATS_AND_FORMULAS.json        # Machine-readable weapon & formula data
 ├── src/
