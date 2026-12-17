@@ -1,8 +1,31 @@
+<p align="center">
+  <img width="100%" src=".github/atelier/cover.svg" alt="The Arena · Roblox   /   Luau" />
+</p>
+
 # Roblox Rival Remake
+
+An unofficial Roblox arena-game remake written in Luau.
+
+`Fan project · Roblox / Luau`
+
+**Explore**
+
+<p>
+  <a href="#live-screenshots"><img src=".github/atelier/waypoint-1.svg" width="134" alt="Screenshots" /></a>&nbsp;
+  <a href="#architecture"><img src=".github/atelier/waypoint-2.svg" width="134" alt="Architecture" /></a>
+</p>
+
+<p>
+  <a href="#installation"><img src=".github/atelier/waypoint-3.svg" width="134" alt="Setup" /></a>&nbsp;
+  <a href="#license"><img src=".github/atelier/waypoint-4.svg" width="134" alt="License" /></a>
+</p>
 
 A 1:1 competitive Roblox RIVALS arena shooter remake built in pure `--!strict` Luau with Rojo, Rokit, Lune headless tests, and Selene linting. Features all 55 official RIVALS weapons balanced to Update 25, a 4-wing Lobby with 13 physical Duel Pads and an interactive Shooting Range, 14 competitive and large-scale maps, 20-tier Ranked Competitive with bans and Onyx decay, 8 Arcade modes, 00:00 UTC Daily Shop, Tasks and Contracts, a 70-tier Season Pass, 11 Seasonal Events, damped `Spring` recoil and sway, `ParabolaMath` server-stepped ballistic projectiles with Katana Deflect and Flamethrower Airblast, 2-bone First-Person Arm IK (`BindToRenderStep` `Camera+1`/`Camera+2`), Crosshair-Zoom ADS, a lens-parented Blackout Circular Sniper Scope with 0-Frame Quickscope, Hold Crouch / Slide-Jump / Fast-Fall / Wall-Skid movement physics, procedural HUD overlays (`DamageVignette`, `FrozenVignette`, `Blinded`, `PaintSplatter`, 4-Prong Animated X-Hitmarker), and 3D Red Player & Bot Combat Highlights.
 
 ## Table of Contents
+
+<details>
+<summary>Open the full section index</summary>
 
 - [Live Screenshots](#live-screenshots)
 - [Overview](#overview)
@@ -19,6 +42,10 @@ A 1:1 competitive Roblox RIVALS arena shooter remake built in pure `--!strict` L
 - [Project Structure](#project-structure)
 - [Contributing](#contributing)
 - [License](#license)
+
+</details>
+
+<img src=".github/atelier/chapter-1.svg" width="100%" alt="" />
 
 ## Live Screenshots
 
@@ -99,6 +126,8 @@ Update 25 mechanics implemented server-side include Bow `2.30s` charge and `3`-s
 - **Controls & Tactile Overlays (`KeybindController.luau`, `CrosshairHitmarkerUI.luau`, `HUDController.luau`, `VFXController.luau`, `ReplicationController.luau`):**
   - `15` rebindable actions (`Sprint`, `Crouch` `C`/`LCtrl`, `Reload` `R`, `QuickMelee` `F`, `QuickUtility` `E`/`G`, `LastWeapon` `Q`, `ThirdPerson` `V`, `Inspect` `B`, `Slot1`–`Slot4`, `Scoreboard` `Tab`, `Emote` `T`, `Interact` `G`) plus Mouse Wheel weapon slot cycling.
   - Procedural `DamageVignette`, `FrozenVignette`, `Blinded` (with Dark-Flash toggle), `PaintSplatter`, center **4-Prong Animated X-Hitmarker**, and **3D Red Enemy Combat Highlight** on both Players and Bots respecting colorblind palette settings.
+
+<img src=".github/atelier/chapter-2.svg" width="100%" alt="" />
 
 ## Architecture
 
@@ -216,3 +245,7 @@ npm run check
 ## License
 
 This project is licensed under the [MIT License](LICENSE).
+
+---
+
+<p><a href="#roblox-rival-remake"><img src=".github/atelier/marginalia.svg" width="134" alt="Back to top" /></a></p>
